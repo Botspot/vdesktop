@@ -821,3 +821,18 @@ Found by Botspot on the T7600: no network, no Tor Connection. On the Pi 5 it wor
 - VDESKTOP_SCREEN_SIZE can be `maximized`. window-relay and window-frame ask the host for it, so it works for all kinds of guests. GNOME in Xephyr (--nested) cannot resize itself, so window-frame writes the size to /run/vdesktop/screen-size.
 - **FAILED FIRST**: asking before the window has a picture. labwc then shows it as maximized, but with the size of the first picture. Now window-relay asks after the first picture, and window-frame half a second after the window appears.
 - **Old bug found**: guests based on wlroots always started with 1280x720 on labwc, whatever the setting said, because labwc repeats the size of the first picture. window-relay replaces that in the first second.
+
+### patch-libc: whole distributions for newer arm64 processors, 2026-12-31
+
+- **Amazon Linux 2023 boots natively on a Raspberry Pi 4** (ARMv8.0), in 26 seconds to the login. With qemu it took about 2 minutes. bash, Python with 16 threads, curl, openssl, dnf and g++ work, and programs that it compiles with `-march=armv8.2-a+crypto` too. The same two services fail as on a Pi 5 (auditd, cloud-init).
+- It refused to start because of a check in `_dl_sysdep_start` of ld-linux-aarch64.so.1, which looks at AT_HWCAP. uname has nothing to do with it, and the kernel gives AT_HWCAP directly to the program, so it cannot be changed from outside. patch-libc removes the jump to the message.
+- Trapping is not enough for the C library: it uses atomics before newer-arm.so is loaded, and while all signals are blocked (pthread_create), where SIGILL always kills. So they become ldaxr/stlxr loops in a new part of the file. Its place in the header is that of a PT_NOTE.
+- Changing the entry point of ld.so breaks running it as a command, like ldd does: it compares AT_ENTRY with its own _start.
+- dnf was slow, because OpenSSL counts references with atomics: 4 µs each when trapped. So OpenSSL, GLib and libstdc++ are replaced too. What is left is C++ code in libdnf and its Python module. Installing g++ took 150 s, with the downloads.
+- AES-128-GCM of openssl: 70 MB/s on the Pi 4, 2658 MB/s on a Pi 5. openssl looks at AT_HWCAP by itself and uses its code without AES instructions.
+- Only used if the programs of the guest fail without it. `dev/test-patch-libc` compares all atomics with the real ones: 124,800 results, no difference.
+- If you kill the terminal of vdesktop while it cleans up, things are left behind. The next start with the same name removes them.
+
+### Updates, 2026-12-31
+
+- vdesktop updates like bvm now: at every start, with `git restore .` and a restart of the script, instead of only if nothing was edited. The `version` file is gone. vdesktop 1 compared with it: it says "Failed to check for updates!" now and continues.

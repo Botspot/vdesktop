@@ -449,13 +449,39 @@ lacks_newer_arm() { #is this an arm64 processor that misses something that newer
   return 1
 }
 
-init_program() { #output the first program of the guest, without the folder that it is mounted to
-  local file target i
-  for file in /usr/lib/systemd/systemd /lib/systemd/systemd ;do
-    uses_systemd && [ -f "$MOUNTPOINT$file" ] && echo "$file" && return
+newer_arm_wanted() { #can and should newer-arm.c help the programs of this guest?
+  #An installer might copy the setting to the new system, where the library is missing. 32-bit programs would complain about it every time
+  [ "$VDESKTOP_NEWER_ARM" == yes ] && [ "$arch" == aarch64 ] && [ "$emulate" != yes ] && [ -z "$drive" ] && lacks_newer_arm && ! ls "$MOUNTPOINT"/{usr/lib,lib}/ld-linux-armhf.so.3 &>/dev/null
+}
+
+add_newer_arm() {
+  add_library newer-arm -fno-stack-protector -Wl,-z,initfirst
+}
+
+patch_libc() { #let the C library of the guest run on this older processor. The changed files are mounted over the original ones, so the guest itself stays as it is
+  local file patched patched_any=1
+  sudo mkdir -p "$rundir/libc"
+  #some other libraries use atomic instructions all the time, and a loop is much faster than newer-arm.c
+  for file in /lib/ld-linux-aarch64.so.1 /usr/lib{64,,/aarch64-linux-gnu}/{libc.so.6,libpthread.so.0,libstdc++.so.6,libcrypto.so.3,libcrypto.so.1.1,libssl.so.3,libglib-2.0.so.0,libgobject-2.0.so.0} /usr/sbin/{ldconfig,sln} ;do
+    file="$(guest_path "$file")"
+    patched="$rundir/libc/${file##*/}"
+    [ -f "$MOUNTPOINT$file" ] && [ ! -e "$patched" ] || continue
+    sudo "$DIRECTORY/patch-libc" "$MOUNTPOINT$file" "$patched" >/dev/null
+    case $? in
+      0) ;;
+      2) continue ;; #nothing to change
+      *) return 1 ;;
+    esac
+    sudo chmod --reference="$MOUNTPOINT$file" "$patched"
+    sudo_mount --bind "$patched" "$MOUNTPOINT$file" && sudo mount -o remount,bind,ro "$MOUNTPOINT$file" || return 1
+    patched_any=0
   done
+  return $patched_any
+}
+
+guest_path() { #output where the file $1 of the guest really is, without the folder that it is mounted to
   #follow the links by hand: seen from here, those with a full path lead to the files of this computer
-  file=/sbin/init
+  local file="$1" target i
   for i in {1..10} ;do
     [ -L "$MOUNTPOINT$file" ] || break
     target="$(readlink "$MOUNTPOINT$file")"
@@ -464,11 +490,21 @@ init_program() { #output the first program of the guest, without the folder that
   echo "$file"
 }
 
-run_natively() { #try some programs that every guest needs. If one fails, output what happened
-  local command output code
+init_program() { #output the first program of the guest
+  local file
+  for file in /usr/lib/systemd/systemd /lib/systemd/systemd ;do
+    uses_systemd && [ -f "$MOUNTPOINT$file" ] && echo "$file" && return
+  done
+  guest_path /sbin/init
+}
+
+run_natively() { #try some programs that every guest needs. If one fails, output what happened. $1 can be a library to load into them
+  local command output code starter=(chroot "$MOUNTPOINT")
+  #the guest gets another /run when it boots, so do not leave anything in this one
+  [ -z "$1" ] || starter=(unshare --mount sh -c 'mount -t tmpfs tmpfs "$1/run" && cp "$2" "$1/run/library.so" && folder="$1" && shift 2 && LD_PRELOAD=/run/library.so exec chroot "$folder" "$@"' sh "$MOUNTPOINT" "$1")
   for command in "/bin/true" "/bin/sh -c true" "$([ ! -e "$MOUNTPOINT/bin/bash" ] || echo "/bin/bash -c true")" "$(! uses_systemd || echo "$(init_program) --version")" ;do
     [ ! -z "$command" ] || continue
-    output="$(sudo LC_ALL=C timeout 20 chroot "$MOUNTPOINT" $command 2>&1)"
+    output="$(sudo LC_ALL=C timeout 20 "${starter[@]}" $command 2>&1)"
     code=$?
     [ $code == 0 ] && continue
     #above 128 the kernel ended it with a signal
@@ -1142,9 +1178,30 @@ install_yad_py() { #the window is made with https://github.com/Botspot/yad-py. I
   return $status
 }
 
-update() { #get the latest version, for the next time that vdesktop starts. Not if somebody has changed the files in here, or while guests use them
-  [ "$VDESKTOP_AUTO_UPDATE" == yes ] && [ -d "$DIRECTORY/.git" ] && ! compgen -G "$XDG_RUNTIME_DIR/vdesktop-*.state" >/dev/null || return
-  [ -z "$(git -C "$DIRECTORY" status --porcelain --untracked-files=no 2>&1)" ] && timeout 60 git -C "$DIRECTORY" pull -q --ff-only
+update_check() { #check for updates and reload the script if necessary. The same as in bvm
+  #the window starts vdesktop again for every guest, and a running guest still needs the files in here
+  [ "$VDESKTOP_UPDATE_CHECKED" != yes ] && ! compgen -G "$XDG_RUNTIME_DIR/vdesktop-*.state" >/dev/null || return 0
+  export VDESKTOP_UPDATE_CHECKED=yes
+  local localhash latesthash branch
+  localhash="$(git -C "$DIRECTORY" rev-parse HEAD 2>/dev/null)"
+  #compare with the branch that is checked out. A detached HEAD does not follow anything
+  branch="$(git -C "$DIRECTORY" symbolic-ref --short -q HEAD 2>/dev/null)"
+  [ -e "$DIRECTORY/.git" ] && [ ! -z "$localhash" ] && [ ! -z "$branch" ] || return 0
+  latesthash="$(timeout 10 git ls-remote https://github.com/Botspot/vdesktop "refs/heads/$branch" 2>/dev/null | awk '{print $1}')"
+  [ ! -z "$latesthash" ] || return 0
+  #a copy with newer commits of its own is not out of date, and git restore below must never touch the work of a developer
+  git -C "$DIRECTORY" merge-base --is-ancestor "$latesthash" "$localhash" 2>/dev/null && return 0
+  if [ "$VDESKTOP_AUTO_UPDATE" != yes ];then
+    echo "Updates available, but you have auto-updates disabled."
+    return 0
+  fi
+  status "Auto-updating Vdesktop for the latest features and improvements..."
+  git -C "$DIRECTORY" restore . #abandon changes to tracked files (otherwise users who modified this script are left behind)
+  if git -C "$DIRECTORY" pull --ff-only </dev/null ;then
+    status "git pull finished. Reloading script..."
+    exec "$DIRECTORY/vdesktop" "$@"
+  fi
+  warning "Failed to update Vdesktop. Continuing..."
 }
 
 #everything from here to main_window is for the window. The list of images is on its left side. The rest opens in a pane on the right side, always one thing at a time
@@ -1725,7 +1782,6 @@ main_window() { #for normal use, this is all that the user needs
   fi
   export PATH="/usr/lib/yad-py/bin:$PATH" DIRECTORY config
   install_icon
-  update &
   
   export gui="$(mktemp -d)" #temporary files of this window
   [ -d "$gui" ] || error "Failed to create a temporary folder"
@@ -1745,6 +1801,7 @@ main_window() { #for normal use, this is all that the user needs
 }
 
 load_settings
+[[ "$1" =~ ^(help|--help|-h)$ ]] || update_check "$@"
 if [ -z "$1" ] && [ ! -z "$WAYLAND_DISPLAY$DISPLAY" ];then
   main_window
   exit 0
@@ -2140,6 +2197,11 @@ esac
 #the processor type is not everything: some arm64 processors cannot run 32-bit programs, and some programs cannot handle the page size of the kernel. So try it
 if [ "$emulate" != yes ];then
   native_problem="$(run_natively)" || emulate=fallback
+  #some distributions are made for newer arm64 processors
+  if [ "$emulate" == fallback ] && newer_arm_wanted && add_newer_arm && patch_libc && run_natively "$rundir/guest/newer-arm.so" >/dev/null ;then
+    status "This system is made for a newer processor. Vdesktop helps it to run on yours."
+    emulate=
+  fi
   if [ "$emulate" == fallback ];then
     warning "The programs of this system do not run on this computer:\n  $native_problem$(explain_problem)"
   elif [ "$arch" == arm ] && [ "$(getconf PAGESIZE)" != 4096 ];then
@@ -2477,9 +2539,9 @@ for path_unit in "$MOUNTPOINT"/lib/systemd/system/*.path ;do
   grep -qs '^ConditionVirtualization=!' "${path_unit%.path}.service" && mask_unit "$(basename "$path_unit")"
 done
 
-#programs for newer arm64 processors. An installer might copy the setting to the new system, where the library is missing. 32-bit programs would complain about it every time
-if [ "$VDESKTOP_NEWER_ARM" == yes ] && [ "$arch" == aarch64 ] && [ "$emulate" != yes ] && [ -z "$drive" ] && lacks_newer_arm && ! ls "$MOUNTPOINT"/{usr/lib,lib}/ld-linux-armhf.so.3 &>/dev/null ;then
-  if add_library newer-arm -fno-stack-protector -Wl,-z,initfirst ;then
+#programs for newer arm64 processors
+if newer_arm_wanted ;then
+  if add_newer_arm ;then
     (cat "$MOUNTPOINT/etc/ld.so.preload" 2>/dev/null; echo /run/vdesktop/newer-arm.so) | guest_file ld.so.preload
     flags+=(--bind-ro="$rundir/ld.so.preload:/etc/ld.so.preload")
   else

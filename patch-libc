@@ -1,0 +1,130 @@
+#!/usr/bin/python3 -I
+#make the C library of a distribution for newer arm64 processors run on an older one. Usage: patch-libc original-file new-file
+#newer-arm.c does newer instructions in software, but it cannot help the C library itself:
+# - Some distributions changed it to end every program if the processor is too old. This removes that check.
+# - It uses atomic instructions of ARMv8.1 before newer-arm.so is loaded, and while it blocks all signals. This replaces them with the older way, a loop.
+#Exit code 2: there is nothing to change in this file
+import re, struct, subprocess, sys, tempfile
+
+original, new = sys.argv[1:3]
+with open(original, 'rb') as file: data = bytearray(file.read())
+if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', data, 18)[0] != 183: sys.exit(original + ' is not an arm64 program')
+
+NOP = 0xd503201f
+LOAD, NOTE = 1, 4
+headers, sections = struct.unpack_from('<QQ', data, 32)
+header_count, _, section_count = struct.unpack_from('<HHH', data, 56)
+#each: type, flags, offset, address, physical address, size in the file, size in memory, alignment
+segments = [struct.unpack_from('<IIQQQQQQ', data, headers + i * 56) for i in range(header_count)]
+loads = [s for s in segments if s[0] == LOAD]
+#the parts with instructions: address, offset, size
+code = []
+for i in range(section_count):
+    _, kind, flags, address, offset, size = struct.unpack_from('<IIQQQQ', data, sections + i * 64)
+    if kind == 1 and flags & 4: code.append((address, offset, size))
+
+def signed(value, bits): return value - (1 << bits) if value >> (bits - 1) else value
+
+def instructions(mask=0, values=(0,)):
+    """all instructions that have one of these values in the bits of mask. There can be a million, so this needs to be quick"""
+    for address, offset, size in code:
+        words = struct.unpack_from(f'<{size // 4}I', data, offset)
+        for i in [i for i, word in enumerate(words) if word & mask in values]: yield address + i * 4, offset + i * 4, words[i]
+
+def remove_check():
+    """the code that prints the message is somewhere at the end of a function. Remove the jumps to it"""
+    texts = set()
+    for match in re.finditer(rb'Fatal glibc error: [^\0]*(processor|CPU)[^\0]*\0', data):
+        texts |= {match.start() - s[2] + s[3] for s in loads if s[2] <= match.start() < s[2] + s[5]}
+    if not texts: return 0
+    printers, before = set(), 0
+    for address, offset, word in instructions():
+        #adrp and add: the address of a text
+        if word & 0xffc00000 == 0x91000000 and before & 0x9f000000 == 0x90000000 and before & 31 == word >> 5 & 31:
+            page = (address - 4 & ~4095) + (signed((before >> 5 & 0x7ffff) << 2 | before >> 29 & 3, 21) << 12)
+            if page + (word >> 10 & 4095) in texts: printers.add(address - 4)
+        before = word
+    removed = 0
+    for address, offset, word in instructions():
+        distance = None
+        if word & 0xff000010 == 0x54000000 or word & 0x7e000000 == 0x34000000: distance = signed(word >> 5 & 0x7ffff, 19) #b.ne, cbz, cbnz
+        elif word & 0x7e000000 == 0x36000000: distance = signed(word >> 5 & 0x3fff, 14) #tbz, tbnz
+        if distance is not None and address + distance * 4 in printers:
+            struct.pack_into('<I', data, offset, NOP)
+            removed += 1
+    if printers and not removed: sys.exit('Found the processor check of ' + original + ', but not the jump to it')
+    return removed
+
+def loop(word, address):
+    """the assembly code that does the same as an atomic instruction, or None if it is another instruction"""
+    s, n, t = word >> 16 & 31, word >> 5 & 31, word & 31
+    pair = word & 0xbfa07c00 == 0x08207c00
+    swap_if = word & 0x3fa07c00 == 0x08a07c00
+    change = word & 0x3f200c00 == 0x38200000 and (word >> 12 & 15) <= 8
+    if not (pair or swap_if or change): return None
+    size = 2 + (word >> 30 & 1) if pair else word >> 30
+    r = 'x' if size == 3 else 'w'
+    end = ('b', 'h', '', '')[size]
+    reg = lambda number, kind=r: kind + ('zr' if number == 31 else str(number))
+    free = [i for i in range(2, 18) if i not in (s, s + 1, t, t + 1, n)][:8]
+    old, value, status, place, a, b, flags, high = free
+    lines = [f'stp x{free[i]}, x{free[i + 1]}, [sp, #{i * 8 - 64 if i == 0 else i * 8}]' + ('!' if i == 0 else '') for i in (0, 2, 4, 6)]
+    lines.append(f'add x{place}, sp, #64' if n == 31 else f'mov x{place}, x{n}')
+    if pair:
+        lines += [f'1: ldaxp {reg(old)}, {reg(high)}, [x{place}]', f'eor {reg(a)}, {reg(old)}, {reg(s)}', f'eor {reg(b)}, {reg(high)}, {reg(s + 1)}',
+          f'orr {reg(a)}, {reg(a)}, {reg(b)}', f'cbnz {reg(a)}, 2f', f'stlxp w{status}, {reg(t)}, {reg(t + 1)}, [x{place}]', f'cbnz w{status}, 1b', 'b 3f',
+          '2: clrex', '3: dmb ish', f'mov {reg(s)}, {reg(old)}', f'mov {reg(s + 1)}, {reg(high)}']
+    elif swap_if:
+        lines += [f'1: ldaxr{end} {reg(old)}, [x{place}]', f'eor {reg(a)}, {reg(old)}, {reg(s)}']
+        if size < 2: lines.append(f'and w{a}, w{a}, #{(255, 65535)[size]}')
+        lines += [f'cbnz {reg(a)}, 2f', f'stlxr{end} w{status}, {reg(t)}, [x{place}]', f'cbnz w{status}, 1b', 'b 3f', '2: clrex', '3: dmb ish']
+        if s != 31: lines.append(f'mov {reg(s)}, {reg(old)}')
+    else:
+        kind = ('add', 'bic', 'eor', 'orr', 'gt', 'lt', 'hi', 'lo', 'swap')[word >> 12 & 15]
+        compare = kind in ('gt', 'lt', 'hi', 'lo')
+        if compare: lines.append(f'mrs x{flags}, nzcv')
+        lines.append(f'1: ldaxr{end} {reg(old)}, [x{place}]')
+        if compare:
+            extend = ('s' if kind in ('gt', 'lt') else 'u') + 'xt' + end if size < 2 else 'mov'
+            lines += [f'{extend} {reg(a)}, {reg(old)}', f'{extend} {reg(b)}, {reg(s)}', f'cmp {reg(a)}, {reg(b)}', f'csel {reg(value)}, {reg(a)}, {reg(b)}, {kind}']
+        elif kind == 'swap': lines.append(f'mov {reg(value)}, {reg(s)}')
+        else: lines.append(f'{kind} {reg(value)}, {reg(old)}, {reg(s)}')
+        lines += [f'stlxr{end} w{status}, {reg(value)}, [x{place}]', f'cbnz w{status}, 1b', 'dmb ish']
+        if compare: lines.append(f'msr nzcv, x{flags}')
+        if t != 31: lines.append(f'mov {reg(t)}, {reg(old)}')
+    lines += [f'ldp x{free[i]}, x{free[i + 1]}, [sp, #{i * 8}]' for i in (2, 4, 6)] + [f'ldp x{free[0]}, x{free[1]}, [sp], #64']
+    return lines + [f'b file + {address + 4:#x}']
+
+def replace_atomics():
+    """put the loops into a new part at the end of the file, and jump there and back"""
+    #the page size can be up to 64 KB
+    start = max(s[3] + s[6] for s in loads) + 0xffff & ~0xffff
+    #the new part needs a place in the list of parts. Notes are only information, and they are behind the others
+    last = max(i for i, s in enumerate(segments) if s[0] == LOAD)
+    spare = [i for i, s in enumerate(segments) if s[0] == NOTE and i > last]
+    lines, places = [], []
+    for address, offset, word in instructions(0x3f000000, (0x38000000, 0x08000000)):
+        text = loop(word, address)
+        if text: places.append((address, offset)); lines += [f'l{len(places)}:'] + text
+    if not places: return 0
+    if not spare: sys.exit('No room for another part in ' + original)
+    with tempfile.TemporaryDirectory() as folder:
+        listing = ''.join(f'.quad l{i + 1}\n' for i in range(len(places)))
+        with open(folder + '/code.s', 'w') as file: file.write('.text\n' + '\n'.join(lines) + '\n.section .list, "a"\n' + listing)
+        subprocess.run(['as', '-o', folder + '/code.o', folder + '/code.s'], check=True)
+        subprocess.run(['ld', '-Ttext', hex(start), '--section-start=.list=0x70000000', '--defsym=file=0', '-e', '0', '-o', folder + '/code', folder + '/code.o'], check=True)
+        parts = []
+        for name in '.text', '.list':
+            subprocess.run(['objcopy', '-O', 'binary', '-j', name, folder + '/code', folder + '/part'], check=True)
+            with open(folder + '/part', 'rb') as file: parts.append(file.read())
+    for (address, offset), target in zip(places, struct.unpack(f'<{len(places)}Q', parts[1])):
+        struct.pack_into('<I', data, offset, 0x14000000 | (target - address >> 2) & 0x3ffffff)
+    data.extend(bytes(-len(data) & 0xffff))
+    struct.pack_into('<IIQQQQQQ', data, headers + spare[-1] * 56, LOAD, 5, len(data), start, start, len(parts[0]), len(parts[0]), 0x10000)
+    data.extend(parts[0])
+    return len(places)
+
+checks, atomics = remove_check(), replace_atomics()
+if not checks and not atomics: sys.exit(2)
+with open(new, 'wb') as file: file.write(data)
+print(f'{original}: removed {checks} processor checks, replaced {atomics} atomic instructions')

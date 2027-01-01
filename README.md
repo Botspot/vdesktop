@@ -295,7 +295,7 @@ If the guest is made for another type of processor, or if its programs do not ru
 <summary><b>Programs for newer processors</b></summary>
 
 Some arm64 programs need a newer processor than a Raspberry Pi 5 (ARMv8.2) or 4 (ARMv8.0) and crash with "Illegal instruction". Vdesktop does the missing instructions in software, so they run anyway. Nothing else gets slower, because this only takes effect when a program would have crashed. Each such instruction takes about a microsecond on a Raspberry Pi 5 and four on a Raspberry Pi 4, so a program that uses many of them is slow.  
-This covers the instructions that normal programs for ARMv8.1 to 8.5 use most, and encryption (AES and SHA), which the Raspberry Pi 4 does not have. It does not cover SVE and some other vector extensions. To turn it off, use `VDESKTOP_NEWER_ARM=no`.
+This covers the instructions that normal programs for ARMv8.1 to 8.5 use most, and encryption (AES and SHA), which the Raspberry Pi 4 does not have. It does not cover SVE and some other vector extensions. Whole systems for newer processors, like Amazon Linux 2023 on a Raspberry Pi 4, start as well: Vdesktop then also changes their C library, but only while they are running. Because of this, such a system cannot update its C library from the inside. To turn it off, use `VDESKTOP_NEWER_ARM=no`.
 
 </details>
 
@@ -314,7 +314,7 @@ Nothing of yours is stored in the Vdesktop folder, so you can delete it and clon
 | change lists | next to each image, or in `VDESKTOP_CHANGES_FOLDER` |
 | change lists of drives and read-only images, downloaded images, and emulators | `~/.local/share/vdesktop` |
 
-When the window opens, Vdesktop gets its latest version from GitHub and uses it the next time. It does not do this if you have edited its files, or if you turn off `VDESKTOP_AUTO_UPDATE`.
+Vdesktop updates itself from GitHub when you start it, unless another system is still running in it. If you have edited its files, an update overwrites your changes. To prevent that, turn off `VDESKTOP_AUTO_UPDATE`.
 
 ## How does it work?
 The goal is for an image to behave exactly as it would on real hardware. Settings like automatic login and the default desktop are left to the guest. Vdesktop only changes what it has to in order to run the system in a container and show it in a window.
@@ -350,6 +350,7 @@ That gives you a login prompt. These are the parts that turn it into a desktop:
  - `window-frame` Does the same as `window-relay` on an X server: for X11 desktops in Xephyr, and for every guest if your own desktop uses X11.
  - `mount-into-guest` Small helper for guests that run with qemu.
  - `newer-arm.c` Does the instructions of newer arm64 processors in software. Loaded into every program of an arm64 guest, if your processor misses any of them.
+ - `patch-libc` Changes the C library of a system for newer arm64 processors, so that it starts on an older one.
  - `fake-screen.c` A monitor, mouse and keyboard for desktops that cannot open a window by themselves, like Cutefish, for GNOME, which only can with a developer tool, and for systems without a desktop, like Kodi. The monitor is a window on the host. Vdesktop compiles it the first time, and again if it changes. Without a GPU, the desktop draws with the CPU.
  - `fex-fix.c` Works around bugs of FEX that kept Firefox and other programs from starting. Vdesktop compiles it when it downloads FEX.
  - `syscall-helper` Lets installers use their virtual drive, loads kernel modules for firewalls and virtual network cards when a guest asks for them, lets Docker set the rules for its containers, and works around a problem of qemu.

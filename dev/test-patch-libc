@@ -1,0 +1,57 @@
+#!/bin/bash
+#checks patch-libc: runs every kind of atomic instruction with random inputs, as it is and replaced by loops. Needs a processor with ARMv8.1, like a Raspberry Pi 5
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+folder="$(mktemp -d)"
+trap 'rm -rf "$folder"' EXIT
+cd "$folder" || exit 1
+
+cat > make.py <<"EOF"
+#a program with every kind of atomic instruction, each with random inputs
+import random
+random.seed(1); out=['.text']; names=[]; 
+def f(text):
+    out.append(f'f{len(names)}: {text}\n ret'); names.append(text)
+for end in '','a','l','al':
+    for size,r in ('b','w'),('h','w'),('','w'),('','x'):
+        for op in 'add clr eor set smax smin umax umin'.split(): 
+            f(f'ld{op}{end}{size} {r}1, {r}2, [x0]'); f(f'ld{op}{end}{size} {r}1, {r}zr, [x0]') if 'a' not in end else f(f'ld{op}{end}{size} {r}1, {r}1, [x0]')
+            f(f'ld{op}{end}{size} {r}zr, {r}9, [x0]')
+            f(f'mov x10, x0\n ld{op}{end}{size} {r}11, {r}10, [x10]\n mov x2, x10')
+        f(f'swp{end}{size} {r}1, {r}2, [x0]'); f(f'swp{end}{size} {r}zr, {r}1, [x0]'); f(f'cas{end}{size} {r}1, {r}2, [x0]'); f(f'cas{end}{size} {r}3, {r}2, [x0]'); f(f'cas{end}{size} {r}zr, {r}2, [x0]')
+        f(f'stp x1, x1, [sp, #-16]!\n ldadd{end}{size} {r}2, {r}3, [sp]\n ldp x4, x5, [sp], #16')
+    for r in 'wx': f(f'casp{end} {r}4, {r}5, {r}6, {r}7, [x0]'); f(f'casp{end} {r}8, {r}9, {r}6, {r}7, [x0]')
+out.append('.data\n.globl table, count\ntable:'); out+= [f' .quad f{i}' for i in range(len(names))]; out.append(f'count: .quad {len(names)}')
+open('at.s','w').write('\n'.join(out)+'\n')
+EOF
+
+cat > test.c <<"EOF"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+extern void *table[]; extern long count;
+/*registers x1-x17 in and out, with the flags*/
+static void go(void *f, uint64_t *mem, uint64_t *r, uint64_t flags) {
+  register uint64_t *x20 __asm__("x20") = r; register void *x21 __asm__("x21") = f; register uint64_t *x22 __asm__("x22") = mem; register uint64_t x23 __asm__("x23") = flags;
+  __asm__ volatile("msr nzcv, x23\n mov x0, x22\n ldp x1,x2,[x20]\n ldp x3,x4,[x20,#16]\n ldp x5,x6,[x20,#32]\n ldp x7,x8,[x20,#48]\n ldp x9,x10,[x20,#64]\n ldp x11,x12,[x20,#80]\n ldp x13,x14,[x20,#96]\n ldp x15,x16,[x20,#112]\n ldr x17,[x20,#128]\n blr x21\n"
+   "stp x1,x2,[x20]\n stp x3,x4,[x20,#16]\n stp x5,x6,[x20,#32]\n stp x7,x8,[x20,#48]\n stp x9,x10,[x20,#64]\n stp x11,x12,[x20,#80]\n stp x13,x14,[x20,#96]\n stp x15,x16,[x20,#112]\n str x17,[x20,#128]\n mrs x23, nzcv"
+   : "+r"(x23) : "r"(x20), "r"(x21), "r"(x22) : "memory","cc","x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","x30");
+  r[17] = x23;
+}
+int main() {
+  srandom(7); static uint64_t mem[2] __attribute__((aligned(16))); uint64_t before[2];
+  for (long i = 0; i < count; i++) for (int n = 0; n < 200; n++) {
+    uint64_t r[18]; for (int k = 0; k < 17; k++) r[k] = ((uint64_t)random() << 33) ^ ((uint64_t)random() << 11) ^ random();
+    mem[0] = before[0] = r[12] ^ 5; mem[1] = before[1] = r[11];
+    if (n % 2) { r[2] = r[3] = r[7] = mem[0]; r[4] = r[8] = mem[1]; if (n % 4 == 1) { r[3] = (uint32_t)mem[0] ; r[4] = mem[0] >> 32; r[7] = r[3]; r[8] = r[4]; } if (n % 8 == 1) mem[0] = 0; }
+    go(table[i], mem, r, (uint64_t)(random() & 15) << 28);
+    uint64_t sum = 0; for (int k = 0; k < 18; k++) { uint64_t v = r[k]; if (v == (uint64_t)(uintptr_t)mem) v = 1; if (i >= 0 && (v ^ (uintptr_t)mem) < 65536*16) v = 2; sum = sum * 1000003 + v; }
+    printf("%ld %d %lx %lx %lx\n", i, n, mem[0], mem[1], sum);
+  }
+}
+EOF
+
+python3 make.py && gcc -O1 -no-pie -march=armv8.2-a -o test test.c at.s && "$DIRECTORY/../patch-libc" test new && chmod +x new || exit 1
+#without random addresses, because the results have some in them
+setarch -R ./test > expected && setarch -R ./new > result || exit 1
+cmp expected result && echo "OK: $(wc -l < result) results are the same"

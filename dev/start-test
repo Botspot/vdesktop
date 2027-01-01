@@ -14,7 +14,7 @@ source <("$DIRECTORY/test-screen" env)
 copy="$XDG_RUNTIME_DIR/vdesktop-test-$VDESKTOP_MACHINE_NAME"
 rm -rf "$copy"
 mkdir "$copy"
-(cd "$DIRECTORY/.." && cp -rp vdesktop guest clipboardsync port-forward memory-guard window-relay window-relay.protocols window-frame mount-into-guest syscall-helper netboot list-systems fex-fix.c fake-screen.c newer-arm.c settings.env icons terminal-run "$copy")
+(cd "$DIRECTORY/.." && cp -rp vdesktop guest clipboardsync port-forward memory-guard window-relay window-relay.protocols window-frame mount-into-guest syscall-helper netboot list-systems fex-fix.c fake-screen.c newer-arm.c patch-libc settings.env icons terminal-run "$copy")
 [ -z "$TEST_RELAY" ] || cp "$TEST_RELAY" "$copy/window-relay"
 #stop-test compares this, to notice if a guest managed to change the sound settings of the host
 "$DIRECTORY/host-sound" > "$copy/host-sound"
