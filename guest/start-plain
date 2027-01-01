@@ -1,0 +1,87 @@
+#!/bin/sh
+#the first program in a guest that does not start with systemd, but with sysvinit, openrc, runit or dinit: do what the files in /run/systemd/system do for the others, then start its init
+#those systems all start their services in another way, so do not touch the services, but the few programs that need a real screen
+. /run/vdesktop/config
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 22
+
+replace() { #run /run/vdesktop/$2 instead of program $1. The original moves to /run/vdesktop-programs
+  file="$(readlink -f "$(command -v "$1" 2>/dev/null)" 2>/dev/null)"
+  [ -f "$file" ] || return
+  #one program with many names. Its other names must keep working
+  case "$file" in
+    */busybox*) return ;;
+  esac
+  original="/run/vdesktop-programs/${1##*/}"
+  : > "$original"
+  mount --bind "$file" "$original" && mount --make-private "$original" && mount --bind "/run/vdesktop/$2" "$file"
+}
+#private, or else the replacement would cover the original in its new place too
+mkdir -p /run/vdesktop-programs
+mount --bind /run/vdesktop-programs /run/vdesktop-programs && mount --make-private /run/vdesktop-programs
+
+#systemd-nspawn protects these, because it does not know that the network belongs to the guest. (start-emulated did this already)
+if [ -f /run/vdesktop/own-network ] || [ "$ENABLE_NETWORK" = yes ];then
+  [ -w /proc/sys/net/ipv4/ip_forward ] || { mount --bind /proc/sys/net /proc/sys/net && mount -o remount,bind,rw /proc/sys/net; } 2>/dev/null
+fi
+#sandboxes like flatpak only get their own /proc if the guest has a complete one somewhere
+mkdir -m 700 /run/vdesktop-private && mkdir /run/vdesktop-private/proc && mount -t proc proc /run/vdesktop-private/proc 2>/dev/null
+[ ! -f /run/vdesktop/cpuinfo ] || mount --bind /run/vdesktop/cpuinfo /proc/cpuinfo
+#installation discs look here for the options of their boot menu
+[ ! -f /run/vdesktop/kernel-options ] || mount --bind /run/vdesktop/kernel-options /proc/cmdline
+
+#the drives in fstab belong to vdesktop, and it has mounted them already. systemd ignores them in a container, the others would stop and ask for the root password
+if [ -f /etc/fstab ];then
+  awk '/^[ \t]*#/ || $1 !~ "^(/dev/|UUID=|LABEL=|PARTUUID=|PARTLABEL=|LIVE)"' /etc/fstab > /run/vdesktop-fstab
+  mount --bind /run/vdesktop-fstab /etc/fstab
+fi
+
+[ ! -d /run/vdesktop/hooks ] || /run/vdesktop/disc-hooks
+
+#text login: the terminal of vdesktop takes the place of the first virtual terminal. See guest/getty
+for name in agetty getty mingetty ;do
+  replace $name getty
+done
+#busybox: its getty cannot be replaced, so change the list of terminals. Without the others, it would try to open them forever
+case "$(readlink -f "$(command -v getty)")" in
+  */busybox*)
+    sed -E '/respawn:.*tty([2-9]|[A-Z])/d ; s/^tty1::/console::/ ; s+/sbin/getty+/run/vdesktop/getty+' /etc/inittab > /run/vdesktop-inittab
+    mount --bind /run/vdesktop-inittab /etc/inittab ;;
+esac
+#sysvinit: a login without getty opens the terminal itself. Do not cover this file, because raspi-config changes it
+if grep -qs '^[^#]*respawn:.*< */dev/tty1' /etc/inittab ;then
+  ln -s console /dev/tty1
+fi
+
+#a real udev would get the news about the hardware of this computer, and act on it. With its own network cards, start-emulated takes care of this
+if [ ! -f /run/vdesktop/own-network ];then
+  for name in udevd eudevd /lib/systemd/systemd-udevd /usr/lib/udev/udevd /usr/lib/udevd ;do
+    replace $name nothing
+  done
+fi
+
+#the file server of nfs is a part of the kernel, so it survives the guest, and then delays the end of vdesktop for minutes
+replace rpc.nfsd nothing
+
+#graphical login: lightdm needs a few settings, and all others that start an X server get the one of vdesktop
+replace lightdm lightdm
+if [ -z "$X_DISPLAY" ];then
+  for name in lightdm sddm gdm gdm3 greetd lxdm slim xdm nodm ;do
+    [ -e /run/vdesktop-programs/$name ] && umount "$(readlink -f "$(command -v $name)")"
+    replace $name nothing
+  done
+fi
+for name in labwc sway wayfire cage ;do
+  replace $name compositor
+done
+replace Xorg xserver
+replace X xserver
+
+#for programs that open the monitor by themselves. systemd gets this from no-seat.conf
+if [ "$NO_SEAT" = yes ];then
+  export LD_PRELOAD=/run/vdesktop/fake-screen.so VDESKTOP_NO_SEAT=yes
+  #batocera does not start games without this. See ioctl in fake-screen.c
+  [ -e /dev/uinput ] || ln -s null /dev/uinput
+fi
+
+exec /sbin/init

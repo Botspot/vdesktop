@@ -1,0 +1,16 @@
+#!/bin/sh
+#takes the place of udevadm
+#without a user namespace, udev does not run. Do nothing then, like the real one does in a chroot, because scripts stop at an error
+if [ ! -e /run/vdesktop/own-network ];then
+  case "$1" in trigger|settle|control) exit 0 ;; esac
+  exec /usr/bin/udevadm "$@"
+fi
+#guests with a user namespace have a udev for their own network cards. The devices of this computer are not theirs to set up, and udevadm would stop with an error at the first one
+#so announce the network cards only, those belong to the guest
+real=/run/vdesktop-udevadm
+#the device manager is the same program with another name
+[ "${0##*/}" = systemd-udevd ] && exec $real/systemd-udevd "$@"
+[ "$1" = trigger ] || exec $real/udevadm "$@"
+$real/udevadm trigger --type=devices --action=add --subsystem-match=net
+$real/udevadm settle -t 30
+exit 0

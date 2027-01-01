@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+#runs inside the guest, started by session-wrapper: add a sound card without hardware to PipeWire
+#the volume icon of raspberry pi os only counts sound cards. Without one it says 'No audio devices found', even if there is a speaker. (sink)
+#the speaker itself is made by session-wrapper, and belongs to this card because both have the same alsa.card number
+import ctypes, struct, sys
+from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_char_p, c_int, c_int32, c_size_t, c_uint32, c_uint64, c_void_p, cast
+
+PROPERTIES = {'media.class': 'Audio/Device', 'device.api': 'alsa', 'device.name': 'vdesktop', 'device.nick': 'Host', 'device.description': 'Host',
+              'alsa.card': '99', 'alsa.card_name': 'Host', 'api.alsa.card': '99', 'api.alsa.card.name': 'Host'}
+
+#--- parameters in the binary format of PipeWire (spa_pod): size, type, content, padded to 8 bytes
+def pod(kind, data):
+    return struct.pack('=II', len(data), kind) + data + b'\0' * (-len(data) % 8)
+def Id(value): return pod(3, struct.pack('=I', value))
+def Int(value): return pod(4, struct.pack('=i', value))
+def String(value): return pod(8, value.encode() + b'\0')
+def Array(*values): return pod(13, struct.pack('=II', 4, 4) + struct.pack(f'={len(values)}i', *values))
+def Object(kind, param, *items):
+    return pod(15, struct.pack('=II', kind, param) + b''.join(struct.pack('=II', key, 0) + value for key, value in items))
+
+YES, OUTPUT = 2, 1
+ENUM_PROFILE, PROFILE, ENUM_ROUTE, ROUTE = 8, 9, 12, 13
+def profile(param):
+    return Object(0x40007, param, (1, Int(0)), (2, String('output')), (3, String('Host')), (4, Int(1000)), (5, Id(YES)))
+def route(param):
+    return Object(0x40009, param, (1, Int(0)), (2, Id(OUTPUT)), (3, Int(0)), (4, String('host-output')), (5, String('Host')), (6, Int(1000)), (7, Id(YES)),
+                  (9, Array(0)), (11, Array(0)), (12, Int(0)))
+PARAMS = {ENUM_PROFILE: profile(ENUM_PROFILE), PROFILE: profile(PROFILE), ENUM_ROUTE: route(ENUM_ROUTE), ROUTE: route(ROUTE)}
+param_buffers = {name: ctypes.create_string_buffer(data, len(data)) for name, data in PARAMS.items()}
+
+#--- structures from spa/monitor/device.h, spa/param/param.h, spa/utils/hook.h and dict.h
+class DictItem(Structure): _fields_ = [('key', c_char_p), ('value', c_char_p)]
+class Dict(Structure): _fields_ = [('flags', c_uint32), ('n_items', c_uint32), ('items', POINTER(DictItem))]
+class ParamInfo(Structure): _fields_ = [('id', c_uint32), ('flags', c_uint32), ('user', c_uint32), ('seq', c_int32), ('padding', c_uint32 * 4)]
+class DeviceInfo(Structure): _fields_ = [('version', c_uint32), ('change_mask', c_uint64), ('flags', c_uint64), ('props', POINTER(Dict)), ('params', POINTER(ParamInfo)), ('n_params', c_uint32)]
+class ParamResult(Structure): _fields_ = [('id', c_uint32), ('index', c_uint32), ('next', c_uint32), ('param', c_void_p)]
+INFO = CFUNCTYPE(None, c_void_p, POINTER(DeviceInfo))
+RESULT = CFUNCTYPE(None, c_void_p, c_int, c_int, c_uint32, c_void_p)
+class Events(Structure): _fields_ = [('version', c_uint32), ('info', INFO), ('result', RESULT), ('event', c_void_p), ('object_info', c_void_p)]
+class Hook(Structure): _fields_ = [('next', c_void_p), ('prev', c_void_p), ('events', c_void_p), ('data', c_void_p), ('removed', c_void_p), ('priv', c_void_p)]
+ADD_LISTENER = CFUNCTYPE(c_int, c_void_p, POINTER(Hook), POINTER(Events), c_void_p)
+SYNC = CFUNCTYPE(c_int, c_void_p, c_int)
+ENUM_PARAMS = CFUNCTYPE(c_int, c_void_p, c_int, c_uint32, c_uint32, c_uint32, c_void_p)
+SET_PARAM = CFUNCTYPE(c_int, c_void_p, c_uint32, c_uint32, c_void_p)
+class Methods(Structure): _fields_ = [('version', c_uint32), ('add_listener', ADD_LISTENER), ('sync', SYNC), ('enum_params', ENUM_PARAMS), ('set_param', SET_PARAM)]
+class Device(Structure): _fields_ = [('type', c_char_p), ('version', c_uint32), ('methods', POINTER(Methods)), ('data', c_void_p)]
+
+items = (DictItem * len(PROPERTIES))(*[(key.encode(), value.encode()) for key, value in PROPERTIES.items()])
+properties = Dict(0, len(items), items)
+READ, WRITE = 2, 4
+param_infos = (ParamInfo * 4)(*[ParamInfo(name, READ | (WRITE if name in (PROFILE, ROUTE) else 0)) for name in PARAMS])
+info = DeviceInfo(0, 0b111, 0, ctypes.pointer(properties), param_infos, len(param_infos))
+listeners = []
+
+@ADD_LISTENER
+def add_listener(device, hook, events, data):
+    #a list with only itself in it, so that PipeWire can remove it later
+    hook.contents.next = hook.contents.prev = ctypes.addressof(hook.contents)
+    hook.contents.events, hook.contents.data = cast(events, c_void_p), data
+    listeners.append((events, data))
+    if events.contents.info:
+        events.contents.info(data, byref(info))
+    return 0
+
+def send_result(seq, kind, result):
+    for events, data in listeners:
+        if events.contents.result:
+            events.contents.result(data, seq, 0, kind, result)
+
+@SYNC
+def sync(device, seq):
+    send_result(seq, 0, None)
+    return 0
+
+@ENUM_PARAMS
+def enum_params(device, seq, name, start, maximum, pod_filter):
+    if name in param_buffers and start == 0 and maximum > 0:
+        result = ParamResult(name, 0, 1, ctypes.addressof(param_buffers[name]))
+        send_result(seq, 1, ctypes.addressof(result))
+    return 0
+
+@SET_PARAM
+def set_param(device, name, flags, param):
+    return 0 #there is only one profile and one output
+
+methods = Methods(0, add_listener, sync, enum_params, set_param)
+device = Device(b'Spa:Pointer:Interface:Device', 0, ctypes.pointer(methods), None)
+
+pw = ctypes.CDLL('libpipewire-0.3.so.0')
+for name, result, arguments in (('pw_init', None, [c_void_p, c_void_p]), ('pw_main_loop_new', c_void_p, [c_void_p]), ('pw_main_loop_get_loop', c_void_p, [c_void_p]),
+                                ('pw_context_new', c_void_p, [c_void_p, c_void_p, c_size_t]), ('pw_context_connect', c_void_p, [c_void_p, c_void_p, c_size_t]),
+                                ('pw_core_export', c_void_p, [c_void_p, c_char_p, c_void_p, c_void_p, c_size_t]), ('pw_main_loop_run', c_int, [c_void_p])):
+    getattr(pw, name).restype, getattr(pw, name).argtypes = result, arguments
+pw.pw_init(None, None)
+loop = pw.pw_main_loop_new(None)
+context = pw.pw_context_new(pw.pw_main_loop_get_loop(loop), None, 0)
+core = pw.pw_context_connect(context, None, 0)
+if not core:
+    sys.exit('PipeWire is not running')
+if not pw.pw_core_export(core, device.type, byref(properties), byref(device), 0):
+    sys.exit('PipeWire refused the sound card')
+pw.pw_main_loop_run(loop)

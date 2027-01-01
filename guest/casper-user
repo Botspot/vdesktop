@@ -1,0 +1,40 @@
+#!/bin/sh
+#runs inside the guest before the login, if it was started from an installation disc of ubuntu or its relatives
+#their user is created by scripts that run before systemd, which containers skip. This runs the same scripts from the guest's own copy
+. /run/vdesktop/config
+wanted_name="$USERNAME"
+
+getent passwd 1000 >/dev/null && exit 0
+
+#same way to choose the name as in scripts/casper
+. /etc/casper.conf
+[ -z "$FLAVOUR" ] && FLAVOUR="$(cut -d' ' -f1 /run/live/medium/.disk/info | tr '[:upper:]' '[:lower:]')" && USERNAME="${FLAVOUR:-$USERNAME}"
+export USERNAME="${wanted_name:-$USERNAME}" USERFULLNAME
+
+#the scripts expect themselves in /scripts, and the system in /root. This is only visible for this service
+mkdir -p /scripts
+mount --bind /usr/share/initramfs-tools/scripts /scripts
+mount --rbind / /root
+
+#they talk to debconf through file descriptors 3 and 4
+fifos="$(mktemp -d)"
+mkfifo "$fifos/in" "$fifos/out"
+debconf-communicate -fnoninteractive casper < "$fifos/in" > "$fifos/out" &
+exec 3> "$fifos/in" 4< "$fifos/out"
+
+export quiet=y
+for script in /scripts/casper-bottom/* ;do
+  case "$script" in
+    #these are for real hardware, or vdesktop does it in another way
+    *mountpoints|*fstab|*swap|*hostname|*keyboard|*xconfig|*preseed|*cdrom.mount|*driver_updates|*server_network|*casperboot) continue ;;
+    #opens the installer automatically
+    *-installer) [ -d /run/vdesktop/drive ] || continue ;;
+  esac
+  [ -x "$script" ] && "$script"
+done
+
+exec 3>&- 4<&-
+wait
+rm -r "$fifos"
+umount /scripts && rmdir /scripts
+getent passwd 1000 >/dev/null

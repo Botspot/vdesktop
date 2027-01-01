@@ -1,0 +1,22 @@
+#!/bin/bash
+#make a picture for the README: put the title bar of Raspberry Pi OS on top of a screenshot of a guest, and save it as webp
+#usage: frame-screenshot picture.png ... (the results go to the screenshots folder)
+#the title of each window is in screenshot-titles. It is the title that the window really had, see: dev/test-screen windows
+#titlebar.png is a photo of a real labwc title bar (theme PiXflat) for a window that is 1280 pixels wide, without its title. This theme has no borders
+
+DIRECTORY="$(readlink -f "$(dirname "$0")")"
+
+error() { #red text and exit 1
+  echo -e "\e[91m$1\e[0m" 1>&2
+  exit 1
+}
+
+for picture in "$@" ;do
+  name="$(basename "${picture%.*}")"
+  [ "$(identify -format %w "$picture")" == 1280 ] || error "$picture must be 1280 pixels wide, like the title bar"
+  title="$(sed -n "s/^$name|//p" "$DIRECTORY/screenshot-titles")"
+  [ -z "$title" ] && error "Add a line to $DIRECTORY/screenshot-titles first: $name|title of the window"
+  #the font and the color of labwc in Raspberry Pi OS: PibotoLt 12
+  magick "$DIRECTORY/titlebar.png" -font "$(fc-match -f '%{file}' PibotoLt)" -pointsize 16 -fill white -gravity center -annotate -2+0 "${title//\%/%%}" \
+    +gravity "$picture" -append -strip -quality 95 -define webp:use-sharp-yuv=true "$DIRECTORY/../screenshots/$name.webp" || error "Failed to convert $picture"
+done

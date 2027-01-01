@@ -1,0 +1,9 @@
+#!/bin/sh
+#runs inside the guest before logind starts: tell logind that this computer has a graphics card
+#udev does that on a real computer, but it does not run in containers. sddm waits forever for a seat with graphics
+card="$(ls /sys/class/drm 2>/dev/null | grep -m1 '^card[0-9]*$')"
+[ -z "$card" ] && exit 0
+name="c$(cat "/sys/class/drm/$card/dev")"
+mkdir -p /run/udev/data /run/udev/tags/master-of-seat /run/udev/tags/seat
+printf 'I:1\nG:seat\nG:master-of-seat\nQ:seat\nQ:master-of-seat\nV:1\n' > "/run/udev/data/$name"
+touch "/run/udev/tags/seat/$name" "/run/udev/tags/master-of-seat/$name"

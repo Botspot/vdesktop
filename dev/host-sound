@@ -1,0 +1,4 @@
+#!/bin/bash
+#show which sound output the host uses, with volume and mute of every output. No guest may ever change these
+echo "default: $(pactl get-default-sink)"
+pactl list sinks | grep -E '^[[:space:]]*(Name|Mute|Volume):' | sed 's/^[[:space:]]*//'

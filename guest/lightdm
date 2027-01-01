@@ -1,0 +1,5 @@
+#!/bin/sh
+#runs inside the guest instead of lightdm, if there is no systemd that could do this. See start-plain
+/run/vdesktop/display-prepare
+export XDG_CONFIG_DIRS=/run/vdesktop/xdg:/etc/xdg
+exec /run/vdesktop-programs/lightdm "$@"

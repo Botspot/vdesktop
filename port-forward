@@ -1,0 +1,130 @@
+#!/usr/bin/python3
+"""Make every TCP port that is listening inside a guest reachable on 127.0.0.1 of the host.
+usage: port-forward NETWORK_NAMESPACE PORT_LIST_FILE [CABLE ADDRESS/BITS ROUTER NAME_SERVER...]        (run by vdesktop, as root)
+The guest has its own network, so its ports never clash with the host. If the host already uses a port number, 10000 is added to it.
+With a CABLE, the guest can also ask there for its address, like in a home network (DHCP). It always gets this one."""
+import asyncio, ctypes, ipaddress, os, socket, struct, sys, threading
+
+libc = ctypes.CDLL(None, use_errno=True)
+guest_net = os.open(sys.argv[1], os.O_RDONLY)
+host_net = os.open('/proc/self/ns/net', os.O_RDONLY)
+CLONE_NEWNET = 0x40000000
+
+def in_guest(function):
+    """run something inside the network of the guest. A socket stays in the network where it was made"""
+    if libc.setns(guest_net, CLONE_NEWNET):
+        raise OSError(ctypes.get_errno(), 'setns')
+    try:
+        return function()
+    finally:
+        libc.setns(host_net, CLONE_NEWNET)
+
+def listening():
+    """{port: address to reach it at} of everything that listens in the guest"""
+    ports = {}
+    for name, family in ('tcp6', socket.AF_INET6), ('tcp', socket.AF_INET):
+        try:
+            lines = open(f'/proc/thread-self/net/{name}').read().splitlines()[1:]
+        except FileNotFoundError:           # no ipv6
+            continue
+        for line in lines:
+            _, local, _, state = line.split()[:4]
+            if state != '0A':
+                continue
+            address, port = local.split(':')
+            # the kernel prints addresses as 32-bit numbers, in the byte order of the cpu
+            raw = b''.join(int(address[i:i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(address), 8))
+            address = socket.inet_ntop(family, raw)
+            ports[int(port, 16)] = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(address, address)
+    return ports
+
+async def pump(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+        writer.write_eof()
+    except OSError:
+        writer.close()
+
+async def forward(reader, writer, address, port):
+    try:
+        family = socket.AF_INET6 if ':' in address else socket.AF_INET
+        sock = in_guest(lambda: socket.socket(family, socket.SOCK_STREAM | socket.SOCK_NONBLOCK))
+        await asyncio.get_running_loop().sock_connect(sock, (address, port))
+        guest_reader, guest_writer = await asyncio.open_connection(sock=sock)
+    except OSError:
+        writer.close()
+        return
+    await asyncio.gather(pump(reader, guest_writer), pump(guest_reader, writer))
+    guest_writer.close()
+    writer.close()
+
+def checksum(data):
+    total = sum(struct.unpack(f'!{len(data) // 2}H', data))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return ~total & 0xffff
+
+def dhcp(cable, address, router, *name_servers):
+    """answer the guest when it asks for its address. This reads and writes whole packets, so that no firewall or DHCP server of the host gets in the way"""
+    own, router = ipaddress.ip_interface(address), ipaddress.ip_address(router).packed
+    options = {1: own.netmask.packed, 3: router, 6: b''.join(ipaddress.ip_address(server).packed for server in name_servers), 51: struct.pack('!I', 1 << 30), 54: router}
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x800))
+    sock.bind((cable, 0x800))
+    mac = sock.getsockname()[4]
+    while True:
+        try:
+            packet = sock.recv(2048)
+            start = 14 + (packet[14] & 15) * 4
+            question = packet[start + 8:]
+            if packet[23] != 17 or packet[start + 2:start + 4] != b'\0C' or question[0] != 1 or question[236:240] != b'c\x82Sc':     # not UDP to port 67, or not a question
+                continue
+            kind, place = 0, 240
+            while question[place] != 255:
+                if question[place] == 53:
+                    kind = question[place + 2]
+                place += 2 + question[place + 1] if question[place] else 1
+            if kind not in (1, 3):                                # 1: is there an address for me? 3: I take it
+                continue
+            body = b'\2' + question[1:8] + bytes(8) + own.ip.packed + router + question[24:236] + b'c\x82Sc' + bytes((53, 1, 2 if kind == 1 else 5))
+            body += b''.join(bytes((number, len(value))) + value for number, value in options.items() if value) + b'\xff'
+            body += bytes(max(0, 300 - len(body)))
+            udp = struct.pack('!4H', 67, 68, 8 + len(body), 0) + body
+            ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, router, b'\xff' * 4)
+            sock.send(b'\xff' * 6 + mac + b'\x08\0' + ip[:10] + struct.pack('!H', checksum(ip)) + ip[12:] + udp)
+        except (IndexError, struct.error):                       # nonsense
+            continue
+        except OSError:                                         # the cable is gone
+            return
+
+async def main():
+    servers = {}                            # guest port: (address in the guest, server, port on the host)
+    while True:
+        ports = in_guest(listening)
+        changed = False
+        for port, (address, server, _) in list(servers.items()):
+            if ports.get(port) != address:
+                server.close()
+                del servers[port]
+                changed = True
+        for port, address in ports.items():
+            if port in servers:
+                continue
+            for host_port in port, port + 10000:
+                try:
+                    handler = lambda r, w, address=address, port=port: forward(r, w, address, port)
+                    servers[port] = address, await asyncio.start_server(handler, '127.0.0.1', host_port), host_port
+                    changed = True
+                    break
+                except (OSError, OverflowError):
+                    continue
+        if changed:
+            with open(sys.argv[2], 'w') as file:
+                for port, (_, _, host_port) in sorted(servers.items()):
+                    file.write(f'guest port {port} is 127.0.0.1:{host_port} on the host\n')
+        await asyncio.sleep(1)
+
+if len(sys.argv) > 3:
+    threading.Thread(target=dhcp, args=sys.argv[3:], daemon=True).start()
+asyncio.run(main())

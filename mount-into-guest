@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+#make one file or folder of the host visible in a running guest. Usage: mount-into-guest <process id in the guest> <path on the host> <path in the guest>
+#machinectl bind cannot do this if the guest has its own user namespace. Needs root
+import ctypes, os, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+def check(result, what):
+  if result < 0:
+    sys.exit(f'{what} failed: {os.strerror(ctypes.get_errno())}')
+  return result
+
+OPEN_TREE, MOVE_MOUNT = 428, 429 #these numbers are the same on arm, arm64 and x86
+AT_FDCWD, OPEN_TREE_CLONE, MOVE_MOUNT_F_EMPTY_PATH, CLONE_NEWNS = -100, 1, 4, 0x20000
+
+pid, source, target = sys.argv[1:]
+mount = check(libc.syscall(OPEN_TREE, AT_FDCWD, source.encode(), OPEN_TREE_CLONE | os.O_CLOEXEC), f'Opening {source}')
+root = os.open(f'/proc/{pid}/root', os.O_PATH)
+check(libc.setns(os.open(f'/proc/{pid}/ns/mnt', os.O_RDONLY), CLONE_NEWNS), 'Entering the guest')
+os.fchdir(root)
+os.chroot('.')
+os.makedirs(os.path.dirname(target), exist_ok=True)
+if not os.path.exists(target):
+  open(target, 'w').close()
+check(libc.syscall(MOVE_MOUNT, mount, b'', AT_FDCWD, target.encode(), MOVE_MOUNT_F_EMPTY_PATH), f'Mounting {target}')

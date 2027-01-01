@@ -1,0 +1,12 @@
+#!/bin/bash
+#check that closing the window of a guest powers it off. Start the guest with start-test first, and wait for its desktop
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+machine="${VDESKTOP_MACHINE_NAME:-test}"
+[ -e "/run/vdesktop-$machine" ] || { echo "FAIL: $machine is not running" ; exit 1 ; }
+"$DIRECTORY/test-screen" close || { echo "FAIL: found no window to close" ; exit 1 ; }
+for i in {1..60} ;do
+  [ -e "/run/vdesktop-$machine" ] || { echo "PASS: $machine powered off" ; exit 0 ; }
+  sleep 0.25
+done
+echo "FAIL: $machine is still running 15 seconds after its window was closed"
+exit 1

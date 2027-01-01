@@ -1,0 +1,118 @@
+#!/bin/sh
+#runs inside the guest, started by lightdm around every desktop session and greeter: connect it to the host
+. /run/vdesktop/config
+
+#lightdm looks at the active virtual terminal to find out if somebody is logged in. Containers have none, so it opens a login screen next to every desktop
+#let that one wait until the desktop is gone. This script keeps running next to every wayland desktop
+if [ "$XDG_SESSION_CLASS" = greeter ] && [ "$XDG_SESSION_TYPE" = wayland ];then
+  while ps -eo uid=,args= | grep '/bin/sh /run/vdesktop/session-wrapper ' | grep -v grep | grep -qv "^ *$(id -u) " ;do
+    sleep 0.5
+  done
+fi
+
+. /run/vdesktop/host-screen
+
+#sound: add a sound card to the sound server of the guest that plays on the host
+#do not simply set PULSE_SERVER to the host: then the volume buttons in here change the volume of the host. (the first-run wizard unmutes it and wakes everybody up)
+if [ -S /run/vdesktop/pulse.sock ];then
+  if command -v wireplumber >/dev/null ;then
+    (for i in $(seq 30) ;do
+      [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+      sleep 1
+    done
+    #still there from the last login?
+    pgrep -u "$(id -u)" -f '^pipewire -c /run/vdesktop/' && exit
+    pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=host node.description=Host media.class=Audio/Sink audio.position="FL,FR" object.linger=true
+      monitor.channel-volumes=true priority.session=2000 device.api=alsa alsa.card=99 alsa.card_name=Host }'
+    pipewire -c /run/vdesktop/pipewire-tunnel.conf &
+    #the volume icon also wants to see a sound card. The alsa.card number connects it with the speaker
+    exec python3 /run/vdesktop/sound-card) >/dev/null 2>&1 &
+  elif command -v pactl >/dev/null ;then
+    #older systems have PulseAudio
+    for i in $(seq 30) ;do
+      pactl info || { sleep 1 ; continue ; }
+      pactl list short sinks | grep -qw host || pactl load-module module-tunnel-sink server=unix:/run/vdesktop/pulse.sock sink_name=host sink_properties=device.description=Host ${HOST_SINK:+sink=$HOST_SINK}
+      #it can take a moment to appear
+      sleep 1
+      pactl set-default-sink host && break
+    done >/dev/null 2>&1 &
+  fi
+fi
+
+#Xsession starts ssh-agent first, which removes every LD_ variable. So set them for the desktop itself
+[ -z "$LD_LIBRARY_PATH" ] || set -- env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" "$@"
+#for compositors that insist on a monitor. It does nothing in the others. (gnome passes its environment on to every program, so session-start gives it to gnome-shell only)
+case "$*" in
+  *gnome*) ;;
+  *) [ ! -f /run/vdesktop/fake-screen.so ] || [ "$XDG_SESSION_TYPE" != wayland ] || set -- env LD_PRELOAD=/run/vdesktop/fake-screen.so "$@" ;;
+esac
+
+#Xsession and the shell set PATH again, so change it after them
+#desktops: these programs would ignore the LD_ variables, so use copies that do not. (see vdesktop)  bin: see guest/bin
+if [ -d /run/vdesktop/desktops ] || [ -x /run/vdesktop/bin/vcgencmd ];then
+  #this is not a program: Xsession then looks for the script of the user, and for this one
+  [ "$*" != default ] || [ -e "$HOME/.xsession" ] || [ -e "$HOME/.Xsession" ] || [ ! -x /usr/bin/x-session-manager ] || set -- /usr/bin/x-session-manager
+  [ ! -x "/run/vdesktop/desktops/${1##*/}" ] || { program="/run/vdesktop/desktops/${1##*/}"; shift; set -- "$program" "$@"; }
+  if [ "$*" != default ];then
+    #Xsession of older systems only accepts the name of a program, without arguments
+    printf '#!/bin/sh\nPATH="/run/vdesktop/desktops:/run/vdesktop/bin:$PATH"\nexec %s\n' "$*" > "$XDG_RUNTIME_DIR/vdesktop-path"
+    chmod +x "$XDG_RUNTIME_DIR/vdesktop-path"
+    set -- "$XDG_RUNTIME_DIR/vdesktop-path"
+  fi
+fi
+
+#Xsession accepts the command only as one word
+#the login screen is not a session of a user: Xsession would start it through ssh-agent, which closes its connection to lightdm
+if [ "$XDG_SESSION_CLASS" = greeter ];then
+  :
+elif [ -x /etc/X11/Xsession ];then
+  set -- /etc/X11/Xsession "$*"
+else
+  set -- sh -lc "exec $*"
+fi
+[ "$XDG_SESSION_TYPE" = wayland ] || exec "$@"
+
+#a nested wayland compositor exits when its window is closed, and also when the user logs out.
+#lightdm shows the login screen after that. If the window was closed, window-relay or window-frame on the host notices, and powers off the guest
+#greetd and sddm do the same, and then window-relay notices it
+#other login managers were replaced by session-start, which has no login screen. Tell the host to power off (see window_watch in vdesktop)
+#if lightdm ends the session, this script gets a signal: that happens after a login, at shutdown, and when the first-run wizard is done
+started=$(date +%s)
+"$@" &
+desktop=$!
+clean_up() { #end what is left of a login screen. cosmic-osk does not notice that its desktop is gone, and then takes more and more memory (1 GB in 8 seconds)
+  local group="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+  #greetd does not set XDG_SESSION_CLASS
+  grep -qx CLASS=greeter "/run/systemd/sessions/$XDG_SESSION_ID" 2>/dev/null && [ "${group%/session-*.scope}" != "$group" ] || return
+  kill -KILL $(grep -vx $$ "$group/cgroup.procs") 2>/dev/null
+}
+trap 'kill $desktop; wait $desktop; clean_up; exit' TERM INT HUP
+
+#cosmic does not tell the services of the user about its display if it runs in a window, so the file chooser and screenshots do not work. Do that for every desktop that forgot it
+([ -z "$WGPU_BACKEND" ] || dbus-update-activation-environment --systemd WGPU_BACKEND ${vulkan_driver:+VK_DRIVER_FILES VK_ICD_FILENAMES}
+for i in $(seq 300) ;do
+  sleep 1
+  systemctl --user show-environment | grep -q '^WAYLAND_DISPLAY=' && exit
+  for socket in "$XDG_RUNTIME_DIR"/wayland-? ;do
+    [ -S "$socket" ] && sleep 2 && systemctl --user show-environment | grep -q '^WAYLAND_DISPLAY=' && exit
+    [ -S "$socket" ] || continue
+    WAYLAND_DISPLAY="$(basename "$socket")"
+    #programs for X11 need DISPLAY too. The X server of the desktop belongs to this user, the one of the host is only a link
+    for wait in $(seq 20) ;do
+      display="$(find /tmp/.X11-unix -type s -user "$(id -u)" -name 'X[0-9]*' 2>/dev/null | head -n1 | sed 's+.*/X+DISPLAY=:+')"
+      [ -z "$display" ] || break
+      sleep 0.5
+    done
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY="$WAYLAND_DISPLAY" $display && exit
+  done
+done) >/dev/null 2>&1 &
+wait $desktop
+exitcode=$?
+clean_up
+sleep 1
+if [ $exitcode != 0 ] && [ $(($(date +%s)-started)) -lt 8 ];then
+  echo crashed > /run/vdesktop/window-closed
+elif [ "$DISPLAY_MANAGER" != lightdm.service ] && [ ! -f /run/vdesktop-login-screen ];then
+  echo closed > /run/vdesktop/window-closed
+fi
+exit $exitcode

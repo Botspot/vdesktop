@@ -1,0 +1,25 @@
+#!/bin/bash
+#download raspberry pi os images, verify the sha256 while unpacking. Input: output folder, then one URL per image. Existing images are skipped
+folder="$1"
+shift
+for url in "$@" ;do
+  name="$(basename "$url" .xz)"
+  if [ -f "$folder/$name" ];then
+    echo "$name: already there"
+    continue
+  fi
+  echo "$name: downloading..."
+  expected="$(curl -sfL "$url.sha256" | awk '{print $1}')"
+  [ -z "$expected" ] && expected="$(curl -sfL "$(dirname "$url")/SHA256SUMS" | grep -F "$(basename "$url")" | awk '{print $1}' | head -n1)"
+  got="$(curl -sfL --retry 5 "$url" | tee >(xz -dc -T2 | dd of="$folder/$name.part" bs=4M conv=sparse iflag=fullblock status=none; echo > "$folder/$name.unpacked") | sha256sum | awk '{print $1}')"
+  while [ ! -f "$folder/$name.unpacked" ];do sleep 1 ;done
+  rm -f "$folder/$name.unpacked"
+  if [ -z "$expected" ] || [ "$expected" != "$got" ];then
+    echo "$name: FAILED checksum: expected '$expected', got '$got'"
+    rm -f "$folder/$name.part"
+    continue
+  fi
+  mv "$folder/$name.part" "$folder/$name"
+  echo "$name: done"
+done
+echo ALL_FINISHED

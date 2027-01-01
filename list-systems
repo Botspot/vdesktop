@@ -1,0 +1,53 @@
+#!/usr/bin/python3 -I
+#make the download list for the window of vdesktop from the one of Raspberry Pi Imager
+#list-systems FILE         output four lines for each system: icon, name, size, link
+#list-systems FILE icons   output the name and link of every icon, for dev/make-system-icons
+import html, json, os, re, sys
+
+#Android and RISC OS need their own kernel. The others have no system on the image that could be booted: it is in an initramfs, in several snaps, or downloaded by an installer. (tested with: vdesktop LINK files)
+INCOMPATIBLE = re.compile(r'Android|RISC OS|Alpine Linux|Ubuntu Core|piCorePlayer|OSMC|info-beamer|Installer for|Misc utility images')
+ICONS = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'icons')
+
+try:
+    with open('/proc/device-tree/model') as file:
+        model = re.match(r'Raspberry Pi (\d)', file.read())
+except OSError:
+    model = None
+
+def systems(items, parents=()):
+    for item in items:
+        names = [*parents, item.get('name', '')]
+        if INCOMPATIBLE.search(' '.join(names)):
+            continue
+        if 'subitems' in item:
+            yield from systems(item['subitems'], names)
+        elif re.fullmatch(r'https?://\S+', item.get('url', '')):
+            yield names, item
+
+def slugs(names):
+    """possible names of the icon, the best one first: 'Ubuntu Desktop (64-bit)' can be ubuntu-desktop-64-bit, ubuntu-desktop-64, ubuntu-desktop or ubuntu"""
+    for name in names[:0:-1] or names:                  #the first one is only a category
+        words = re.findall(r'[a-z0-9]+', name.lower())
+        for count in range(len(words), 0, -1):
+            yield '-'.join(words[:count])
+
+def main():
+    with open(sys.argv[1]) as file:
+        found = systems(json.load(file)['os_list'])
+    if sys.argv[2:] == ['icons']:
+        for names, item in found:
+            #one icon for all versions
+            print(names[-2] if len(names) > 2 else names[-1], item.get('icon', ''), sep='\t')
+        return
+    for names, item in found:
+        devices, name = item.get('devices', []), names[-1]
+        #there is often one image for each Raspberry Pi. Only show those for this one. On a PC, show those for any
+        if devices and not any(device.startswith(f'pi{model[1]}-' if model else 'pi') for device in devices):
+            continue
+        if len(names) > 2 and names[-2].split()[0].lower() not in name.lower():
+            name = f'{names[-2]}: {name}'
+        icon = next((path for slug in slugs(names) if os.path.exists(path := f'{ICONS}/distros/{slug}.png')), f'{ICONS}/web.png')
+        size = item.get('image_download_size') or 0
+        print(icon, html.escape(' '.join(name.split()), quote=False), f'{size / 1e6:.0f} MB' if size else '', item['url'], sep='\n')
+
+main()

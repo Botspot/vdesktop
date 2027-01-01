@@ -1,0 +1,103 @@
+#!/bin/bash
+#invisible wayland screen for testing vdesktop without touching the real desktop.
+#usage: test-screen start [WxH] | env | shot file.png | click X Y | scroll X Y steps | type text | key name | resize WxH | close | stop
+#adapted from the subscreen functions of https://github.com/Botspot/automaton
+
+error() { #red text and exit 1
+  echo -e "\e[91m$1\e[0m" 1>&2
+  exit 1
+}
+
+#the hidden-screen skill does all of this now, and can show the screen to Botspot: test-screen show, test-screen hide. The rest of this script is only for labwc, which it does not have
+hidden_screen="$HOME/.claude/skills/hidden-screen/scripts/hidden-screen"
+if [ -x "$hidden_screen" ] && [ -z "$TEST_COMPOSITOR" ];then
+  [ -z "$VDESKTOP_SCREEN" ] || export HIDDEN_SCREEN="$VDESKTOP_SCREEN"
+  case "$1" in
+    start) exec "$hidden_screen" start "${2:-1280x800}" "${@:3}" ;;
+    resize) exec "$hidden_screen" sway "[title=\".*\"] floating enable, resize set ${2/x/ }, move position 0 0" ;;
+    close) exec "$hidden_screen" sway '[title=".*"] kill' ;;
+    *) exec "$hidden_screen" "$@" ;;
+  esac
+fi
+
+#where this screen keeps its files. Set VDESKTOP_SCREEN to run several screens at once
+state="$XDG_RUNTIME_DIR/vdesktop-screen-${VDESKTOP_SCREEN:-main}"
+
+if [ "$1" != start ];then
+  [ -f "$state/env" ] || error "No test screen is running. Start one with: $0 start"
+  source "$state/env"
+fi
+
+case "$1" in
+  resize) #change the size of the window that is open
+    swaymsg "[title=\".*\"] floating enable, resize set ${2/x/ }, move position 0 0" >/dev/null
+    ;;
+  close) #close the window that is open
+    if [ -z "$SWAYSOCK" ];then
+      wlrctl toplevel close app_id:vdesktop
+    else
+      swaymsg '[title=".*"] kill' >/dev/null
+    fi
+    ;;
+  start)
+    [ -f "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2>/dev/null && error "This test screen is already running"
+    rm -rf "$state"
+    mkdir -p "$state"
+    echo "output HEADLESS-1 mode ${2:-1280x720}
+xwayland force
+default_border none
+${TEST_FLOATING:+for_window [title=\".*\"] floating enable}
+exec echo \"export WAYLAND_DISPLAY=\$WAYLAND_DISPLAY DISPLAY=\$DISPLAY SWAYSOCK=\$SWAYSOCK XDG_SESSION_TYPE=wayland\" > $state/env" > "$state/sway.conf"
+    
+    #sway takes the first free number for its X server. If that is :0, programs of the real desktop that expect it there would open on this invisible screen, and get its clicks
+    #so make the low numbers look taken until sway has started
+    reserved=()
+    for number in {0..19} ;do
+      (set -o noclobber; printf '%10d\n' $$ > "/tmp/.X$number-lock") 2>/dev/null && reserved+=("/tmp/.X$number-lock")
+    done
+    trap '[ -z "${reserved[*]}" ] || rm -f "${reserved[@]}"' EXIT
+    
+    #automaton draws with the CPU (pixman), but then a guest that draws with the GPU cannot show its window. Set TEST_RENDERER=pixman to test that case
+    compositor=(sway -c "$state/sway.conf")
+    if [ "$TEST_COMPOSITOR" == labwc ];then
+      #the compositor of raspberry pi os. Some guests behave differently on it. (resize only works with sway)
+      mkdir "$state/labwc"
+      compositor=(labwc -C "$state/labwc" -s "sh -c 'wlr-randr --output HEADLESS-1 --custom-mode ${2:-1280x720}; echo export WAYLAND_DISPLAY=\$WAYLAND_DISPLAY DISPLAY=\$DISPLAY XDG_SESSION_TYPE=wayland > $state/env'")
+    fi
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${TEST_RENDERER:-gles2}" WLR_RENDER_DRM_DEVICE="$(ls /dev/dri/renderD* | head -n1)" setsid env -u WLR_XWAYLAND "${compositor[@]}" &>"$state/sway.log" </dev/null &
+    echo $! > "$state/pid"
+    
+    for i in {1..50} ;do
+      [ -s "$state/env" ] && break
+      sleep 0.1
+    done
+    [ -s "$state/env" ] || error "sway did not start: $(tail -5 "$state/sway.log")"
+    rm -f "${reserved[@]}"
+    reserved=()
+    source "$state/env"
+    setsid wayvnc --render-cursor --unix-socket --socket="$state/vnc-ctl.sock" "$state/vnc.sock" &>"$state/wayvnc.log" </dev/null &
+    echo $! >> "$state/pid"
+    for i in {1..50} ;do
+      [ -S "$state/vnc.sock" ] && break
+      sleep 0.1
+    done
+    [ -S "$state/vnc.sock" ] || error "wayvnc did not start: $(tail -5 "$state/wayvnc.log")"
+    cat "$state/env"
+    ;;
+  env)
+    cat "$state/env"
+    ;;
+  shot)
+    grim "$2"
+    ;;
+  click|scroll|type|key)
+    "$(dirname "$(readlink -f "$0")")/vnc-input.py" "$state/vnc.sock" "$@"
+    ;;
+  stop)
+    kill $(cat "$state/pid")
+    rm -rf "$state"
+    ;;
+  *)
+    error "Unknown command '$1'"
+    ;;
+esac

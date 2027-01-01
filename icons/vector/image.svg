@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<path d="M7 2H20L27 9V28A2 2 0 0 1 25 30H7A2 2 0 0 1 5 28V4A2 2 0 0 1 7 2Z" fill="#2196f3"/>
+<polygon points="20,2 27,9 20,9" fill="#7cc4ff"/>
+<ellipse cx="16" cy="19" rx="6.5" ry="6.5" fill="#1668b3"/>
+<ellipse cx="16" cy="19" rx="2.2" ry="2.2" fill="#7cc4ff"/>
+</svg>

@@ -1,0 +1,112 @@
+#!/bin/bash
+#click through the first-run wizard of raspberry pi os (buster and newer) on a 1280x720 test screen. Creates user tester with password testing123. (buster only has user pi, so there it changes that password)
+#screenshots of every page go to the folder in $1. If a new version of the wizard has other pages, look at those to find out where it got stuck
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+folder="${1:-$DIRECTORY/../scratchpad/oobe}"
+mkdir -p "$folder"
+rm -f "$folder"/*.png
+temporary="$(mktemp -d "$XDG_RUNTIME_DIR/vdesktop-oobe.XXXXXX")"
+trap 'rm -rf "$temporary"' EXIT
+
+difference() { #output how many pixels differ between two pictures. Ignores the buttons at the bottom of the wizard, which light up when they are clicked
+  compare -metric AE -extract 1280x480+0+0 "$1" "$2" null: 2>&1 | sed 's/[ .].*//'
+}
+
+type_text() { #type $1 into the field that has the keyboard, and wait until it is there. (the guest can be slow) A blinking cursor is less than 40 pixels
+  local i changed=no
+  "$DIRECTORY/test-screen" shot "$temporary/before.png"
+  cp "$temporary/before.png" "$temporary/previous.png"
+  "$DIRECTORY/test-screen" type "$1"
+  for i in {1..30} ;do
+    sleep 0.4
+    "$DIRECTORY/test-screen" shot "$temporary/now.png"
+    [ "$(difference "$temporary/before.png" "$temporary/now.png")" -gt 60 ] && changed=yes
+    [ $changed == yes ] && [ "$(difference "$temporary/previous.png" "$temporary/now.png")" -lt 40 ] && return
+    mv "$temporary/now.png" "$temporary/previous.png"
+  done
+  echo "The text did not arrive after 12 seconds"
+}
+
+page() { #take a screenshot with name $1, then click on button $2, then wait until the next page is there and has stopped moving
+  local i button changed=no
+  "$DIRECTORY/test-screen" shot "$folder/$1.png"
+  case "$2" in
+    next) button="$next" ;;
+    skip) button="$skip" ;;
+    none) return ;;
+  esac
+  "$DIRECTORY/test-screen" click $button
+  cp "$folder/$1.png" "$temporary/previous.png"
+  for i in {1..40} ;do
+    sleep 0.7
+    "$DIRECTORY/test-screen" shot "$temporary/now.png"
+    #small numbers are a blinking cursor or the clock
+    [ "$(difference "$folder/$1.png" "$temporary/now.png")" -gt 1500 ] && changed=yes
+    [ $changed == yes ] && [ "$(difference "$temporary/previous.png" "$temporary/now.png")" -lt 300 ] && return
+    #a click can get lost when the computer is very busy
+    [ $changed == no ] && [ $((i%10)) == 0 ] && "$DIRECTORY/test-screen" click $button
+    mv "$temporary/now.png" "$temporary/previous.png"
+  done
+  #going on would click on the wrong things, and the desktop behind a stuck wizard could look like a success
+  "$DIRECTORY/test-screen" shot "$folder/$1-stuck.png"
+  echo "Page $1 did not go away after 28 seconds. See the screenshots in $folder"
+  exit 1
+}
+
+for i in {1..60} ;do
+  "$DIRECTORY/guest-run" pgrep -x piwiz >/dev/null && break
+  sleep 0.5
+done
+"$DIRECTORY/guest-run" pgrep -x piwiz >/dev/null || { echo "The wizard did not start" ; exit 1 ; }
+#wait until it has drawn its first page: a black or plain screen has only a few colors
+for i in {1..60} ;do
+  "$DIRECTORY/test-screen" shot "$temporary/now.png"
+  [ "$(identify -format %k "$temporary/now.png")" -gt 100 ] && break
+  sleep 0.5
+done
+sleep 3
+
+#where the buttons and the first text field are
+user=tester
+codename="$("$DIRECTORY/guest-run" sh -c '. /etc/os-release; echo $VERSION_CODENAME' | tr -d '\r')"
+case "$codename" in
+  buster) next='838 505' skip='746 505' field='760 354' user=pi ;;
+  bullseye) next='813 536' skip='710 536' field='730 371' ;;
+  *) next='838 514' skip='734 514' field='760 344' ;;
+esac
+
+page 1-welcome next
+page 2-country next
+"$DIRECTORY/test-screen" click $field
+if [ $user == tester ];then
+  type_text tester
+  "$DIRECTORY/test-screen" key tab
+fi
+type_text testing123
+"$DIRECTORY/test-screen" key tab
+type_text testing123
+page 3-user next
+[[ "$codename" == bu* ]] && page 4-screen next
+#the page to choose a browser only exists if none is installed. 
+#ask for an answer in words, because guest-run itself can fail when the computer is busy
+for i in {1..5} ;do
+  browser="$("$DIRECTORY/guest-run" sh -c 'if command -v chromium || command -v chromium-browser || command -v firefox ;then echo installed ;else echo missing ;fi' | tr -d '\r' | tail -n1)"
+  [ ! -z "$browser" ] && break
+  sleep 1
+done
+[ "$browser" == missing ] && page 4-browser next
+page 5-update skip
+page 6-done next
+
+for i in {1..60} ;do
+  if "$DIRECTORY/guest-run" pgrep -u $user -f 'wf-panel-pi|lxpanel' &>/dev/null ;then
+    sleep 4
+    page 7-desktop none
+    echo "The desktop of the new user is running"
+    exit 0
+  fi
+  sleep 0.5
+done
+page 7-failed none
+echo "The desktop did not start. See the screenshots in $folder"
+exit 1

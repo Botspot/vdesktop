@@ -1,0 +1,9 @@
+#!/bin/sh
+#runs inside the guest instead of a service that cannot work here, if there is no systemd that could switch it off. If this ended, the service would be started again and again
+for argument in "$@" ;do
+  case "$argument" in
+    #it should go to the background. Whoever started it waits until then
+    -d|--daemon) sleep 2147483647 </dev/null >/dev/null 2>&1 & exit 0 ;;
+  esac
+done
+exec sleep 2147483647

@@ -1,0 +1,3 @@
+#!/bin/sh
+#a container has no virtual terminals to switch to. Setup dialogs must not fail because of that
+exit 0

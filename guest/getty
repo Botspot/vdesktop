@@ -1,0 +1,19 @@
+#!/bin/sh
+#runs inside the guest instead of getty, if there is no systemd: only the first virtual terminal exists here, and that is the terminal of vdesktop
+. /run/vdesktop/config
+for name in "$@" ;do
+  shift
+  case "${name#/dev/}" in
+    tty1|console) name=console found=yes ;;
+    tty[0-9]*|tty[A-Z]*|hvc*) exec sleep 2147483647 ;;
+    linux) name="${TERMINAL:-linux}" ;;
+    --noclear) ;;
+  esac
+  set -- "$@" "$name"
+done
+[ -z "$found" ] || mkdir /run/vdesktop-console 2>/dev/null || [ "$(cat /run/vdesktop-console/pid)" = $$ ] || ! kill -0 "$(cat /run/vdesktop-console/pid)" 2>/dev/null || exec sleep 2147483647 #systems with a login on both of them
+[ -z "$found" ] || echo $$ > /run/vdesktop-console/pid
+for program in /run/vdesktop-programs/agetty /run/vdesktop-programs/getty /run/vdesktop-programs/mingetty ;do
+  [ ! -s $program ] || exec $program "$@"
+done
+exec /sbin/getty "$@"

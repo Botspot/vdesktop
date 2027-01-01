@@ -1,0 +1,560 @@
+#!/usr/bin/python3
+"""The window of a guest on an X server, like window-relay on Wayland: it stays open, no matter which desktops and login screens draw into it. For Xephyr, and for Wayland desktops if the host uses X11.
+usage: window-frame NAME CLOSED_FILE WIDTHxHEIGHT [SOCKET]              (run by vdesktop, as the user of the desktop)
+Prints the number of the window, for Xephyr -parent. When the user closes it, "closed" is written to CLOSED_FILE.
+
+Whatever is inside of the window gets its size, and the keyboard. The newest is on top, that is how the lock screen covers the desktop.
+SOCKET is an X server for the guest. Everything goes to the real one, but windows that would be on the desktop of the host are put into this window instead.
+fake-screen.c uses SOCKET too, but it speaks wayland. See Screen."""
+import collections, contextlib, ctypes, os, re, selectors, socket, struct, sys, time
+from ctypes import byref, c_char_p, c_int, c_int16, c_int32, c_long, c_uint, c_uint8, c_uint16, c_uint32, c_uint64, c_ulong, c_void_p
+
+name, closed_file, size = sys.argv[1:4]
+width, height = (1280, 720) if size == 'maximized' else map(int, size.split('x'))
+KEY, KEY_UP, BUTTON, BUTTON_UP, MOTION, ENTER, LEAVE, FOCUS, FOCUS_LOST, EXPOSE = 2, 3, 4, 5, 6, 7, 8, 9, 10, 12          # types of events
+DESTROYED, UNMAPPED, MAPPED, MESSAGE = 17, 18, 19, 33
+WAITING = 1 << 22                                       # stop reading from a side while the other one has to take this many bytes
+selector = selectors.DefaultSelector()
+
+x11 = ctypes.CDLL('libX11.so.6')
+x11.XOpenDisplay.restype = c_void_p
+for function in 'XDefaultRootWindow', 'XCreateSimpleWindow', 'XInternAtom':
+    getattr(x11, function).restype = c_ulong
+display = c_void_p(x11.XOpenDisplay(None))
+if not display:
+    sys.exit('cannot open the display ' + os.environ.get('DISPLAY', ''))
+# windows can disappear at any time. By default, that would end this program with an error
+handler = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda display, error: 0)
+x11.XSetErrorHandler(handler)
+root = x11.XDefaultRootWindow(display)
+
+class Frame:
+    def __init__(self):
+        self.window = x11.XCreateSimpleWindow(display, c_ulong(root), 0, 0, width, height, 0, c_ulong(0), c_ulong(0))
+        self.inside, self.visible, self.closing = [], False, False
+        self.screens = {}                               # number of a window: the Screen that draws into it
+        x11.XSelectInput(display, c_ulong(self.window), c_long(1 << 17 | 1 << 19 | 1 << 21))  # StructureNotify, SubstructureNotify, FocusChange
+        x11.XSetClassHint(display, c_ulong(self.window), (c_char_p * 2)(b'vdesktop', b'vdesktop'))
+        self.close_message = x11.XInternAtom(display, b'WM_DELETE_WINDOW', 0)
+        x11.XSetWMProtocols(display, c_ulong(self.window), byref(c_ulong(self.close_message)), 1)
+        x11.XSetWMHints(display, c_ulong(self.window), byref((c_long * 7)(1, 1)))             # wants the keyboard
+        self.size, self.maximize_at = None, None
+        self.set_mode('X11')
+        x11.XSync(display, 0)
+
+    def set_mode(self, mode):
+        x11.XStoreName(display, c_ulong(self.window), f'{name} ({mode})'.encode())
+
+    def set_maximized(self):
+        """ask the window manager for it, as a taskbar would. labwc ignores the size if this comes before it has shown the window, and nothing tells when that was"""
+        self.maximize_at = None
+        sides = [x11.XInternAtom(display, b'_NET_WM_STATE_MAXIMIZED_' + side, 0) for side in (b'VERT', b'HORZ')]
+        event = (c_long * 24)(MESSAGE, 0, 1, 0, self.window, x11.XInternAtom(display, b'_NET_WM_STATE', 0), 32, 1, *sides, 1)
+        x11.XSendEvent(display, c_ulong(root), 0, c_long(1 << 19 | 1 << 20), byref(event))
+        x11.XFlush(display)
+
+    def geometry(self, window):
+        values = [c_ulong()] + [c_int() for _ in range(2)] + [c_uint() for _ in range(4)]
+        return [value.value for value in values[1:5]] if x11.XGetGeometry(display, c_ulong(window), *map(byref, values)) else None
+
+    def update(self):
+        changed = False
+        while x11.XPending(display):
+            event = (c_long * 24)()
+            x11.XNextEvent(display, byref(event))
+            kind, inside = event[0] & 0xff, event[5]
+            if KEY <= kind <= EXPOSE and event[4] in self.screens:
+                self.screens[event[4]].input(kind, event)
+                continue
+            changed = True
+            if kind == MESSAGE and event[7] == self.close_message:
+                self.close()
+            elif kind in (MAPPED, UNMAPPED, DESTROYED) and inside != self.window:
+                if inside in self.inside:
+                    self.inside.remove(inside)
+                if kind == MAPPED:
+                    self.inside.append(inside)
+        if not changed or not self.inside or self.closing:
+            return
+        if not self.visible:
+            self.visible = True
+            x11.XMapWindow(display, c_ulong(self.window))
+            if size == 'maximized':
+                self.maximize_at = time.monotonic() + 0.5
+        own = self.geometry(self.window)
+        if own and own[2:] != self.size:                # gnome in Xephyr cannot find out by itself
+            self.size = own[2:]
+            with contextlib.suppress(OSError):          # the guest may be shutting down
+                with open(os.path.join(os.path.dirname(closed_file), 'screen-size'), 'w') as file:
+                    file.write('{}x{}\n'.format(*self.size))
+        for inside in self.inside:
+            if own and self.geometry(inside) not in (None, [0, 0, *own[2:]]):
+                x11.XMoveResizeWindow(display, c_ulong(inside), 0, 0, own[2], own[3])
+            if own and inside in self.screens:
+                self.screens[inside].resize(*own[2:])
+        focus, revert = c_ulong(), c_int()
+        x11.XGetInputFocus(display, byref(focus), byref(revert))
+        if focus.value in (self.window, *self.inside[:-1]):                                   # what is covered by a lock screen must not get any keys
+            x11.XSetInputFocus(display, c_ulong(self.inside[-1]), 2, c_ulong(0))              # 2: give it back to this window afterwards
+        x11.XSync(display, 0)
+
+    def close(self):
+        print('window closed', flush=True)
+        self.closing = True                             # do not let a login screen open it again while the guest shuts down
+        with open(closed_file, 'w') as file:
+            file.write('closed\n')
+        x11.XWithdrawWindow(display, c_ulong(self.window), 0)
+        x11.XFlush(display)
+
+class Side:
+    """one end of the connection between a program of the guest and the X server"""
+    def __init__(self, sock):
+        self.sock, self.other, self.out = sock, None, collections.deque()
+        self.change = None                              # looks at what comes from here
+        sock.setblocking(False)
+
+    def ready(self, mask):
+        if mask & selectors.EVENT_WRITE:
+            self.flush()
+        if mask & selectors.EVENT_READ:
+            data, fds, _, _ = socket.recv_fds(self.sock, 1 << 18, 253, socket.MSG_CMSG_CLOEXEC)
+            if not data:
+                raise ConnectionError
+            self.other.out.append([memoryview(self.change(data) if self.change else data), fds])
+            self.other.flush()
+
+    def flush(self):
+        while self.out:
+            data, fds = self.out[0]
+            if not data:                                # a part of it has to wait for the rest
+                if not fds or len(self.out) == 1:
+                    if fds:
+                        break
+                    self.out.popleft()
+                    continue
+                self.out[1][1][:0] = fds
+                self.out.popleft()
+                continue
+            try:
+                sent = socket.send_fds(self.sock, [data], fds) if fds else self.sock.send(data)
+            except BlockingIOError:
+                break
+            while fds:
+                os.close(fds.pop())
+            self.out[0][0] = data[sent:]
+        self.watch()
+        self.other.watch()
+
+    def watch(self):
+        events = selectors.EVENT_WRITE if any(data for data, _ in self.out) else 0
+        if sum(len(data) for data, _ in self.other.out) < WAITING:
+            events |= selectors.EVENT_READ
+        if self.sock in selector.get_map():
+            selector.unregister(self.sock)
+        if events:
+            selector.register(self.sock, events, self)
+
+    def close(self):
+        for end in self, self.other:
+            if end.sock in selector.get_map():
+                selector.unregister(end.sock)
+            for _, fds in end.out:
+                for fd in fds:
+                    os.close(fd)
+            end.sock.close()
+
+class Requests:
+    """change the parent of new windows from the desktop of the host to the frame. Everything else stays as it is"""
+    def __init__(self):
+        self.buffer, self.skip, self.started, self.foreign = b'', 0, False, False
+
+    def __call__(self, data):
+        if self.foreign:
+            return data
+        data, self.buffer = bytearray(self.buffer + data), b''
+        position = self.skip
+        while position < len(data):
+            left = len(data) - position
+            if not self.started:                        # the first message has the password
+                if data[position] != ord('l'):          # made for a processor with another byte order
+                    self.foreign = True
+                    return data
+                if left < 12:
+                    break
+                self.started = True
+                position += 12 + sum(length + -length % 4 for length in struct.unpack_from('<HH', data, position + 6))
+                continue
+            if left < 4:
+                break
+            opcode, length = data[position], struct.unpack_from('<H', data, position + 2)[0]
+            if not length:                              # a big one, its length follows
+                if left < 8:
+                    break
+                length, = struct.unpack_from('<I', data, position + 4)
+                if not length:
+                    raise ConnectionError
+            if opcode == 1:                             # CreateWindow. The tiny ones are never visible, they are used to send messages
+                if left < 24:
+                    break
+                parent, _, _, wide, high = struct.unpack_from('<IhhHH', data, position + 8)
+                if parent == root and wide > 99 and high > 99:
+                    struct.pack_into('<I', data, position + 8, frame.window)
+                    frame.set_mode('Wayland')
+                    print('a new desktop or login screen uses the window', flush=True)
+            position += length * 4
+        self.skip = max(0, position - len(data))
+        if position < len(data):
+            data, self.buffer = data[:position], bytes(data[position:])
+        return data
+
+class Screen:
+    """The monitor of fake-screen.c, which speaks wayland. This only knows the messages that are used there. The numbers of messages are from the protocol files of wayland.
+    A picture is in the memory of the GPU (a dmabuf, the X server gets it with DRI3), or a part of one big memory (a pool, with MIT-SHM). It is copied into the window when it is shown."""
+    SERVES = {b'wl_compositor': 4, b'zwp_linux_dmabuf_v1': 3, b'wl_seat': 5, b'xdg_wm_base': 1, b'wl_shm': 1}
+    BUTTONS = {1: 0x110, 2: 0x112, 3: 0x111, 8: 0x113, 9: 0x114}
+    WHEEL = {4: (0, -1), 5: (0, 1), 6: (1, -1), 7: (1, 1)}                                    # button: direction, steps
+    library = None
+
+    def __init__(self, sock):
+        self.sock, self.buffer, self.fds, self.out = sock, b'', collections.deque(), bytearray()
+        sock.setblocking(False)
+        if not Screen.library:
+            self.load()
+        self.objects = {1: 'wl_display'}                # number: type
+        self.numbers = {}                               # type: number of the last one
+        self.pictures, self.pools = {}, {}
+        self.planes, self.callbacks = [], []
+        self.attached = self.shown = None
+        self.last_frame, self.serial, self.size = 0, 0, frame.geometry(frame.window)[2:]
+        self.window = x11.XCreateSimpleWindow(display, c_ulong(frame.window), 0, 0, *self.size, 0, c_ulong(0), c_ulong(0))
+        # keys, buttons, mouse in and out and moved, uncovered, focus
+        x11.XSelectInput(display, c_ulong(self.window), c_long(1 | 2 | 4 | 8 | 16 | 32 | 64 | 1 << 15 | 1 << 21))
+        self.context = c_void_p(x11.XCreateGC(display, c_ulong(self.window), c_ulong(0), None))
+        x11.XSetGraphicsExposures(display, self.context, 0)
+        # the desktop draws its own pointer
+        color, empty = (c_long * 2)(), x11.XCreateBitmapFromData(display, c_ulong(self.window), b'\0', 1, 1)
+        pointer = x11.XCreatePixmapCursor(display, c_ulong(empty), c_ulong(empty), byref(color), byref(color), 0, 0)
+        x11.XDefineCursor(display, c_ulong(self.window), c_ulong(pointer))
+        frame.screens[self.window] = self
+        selector.register(sock, selectors.EVENT_READ, self)
+
+    def load(self):
+        for function in 'XCreatePixmapCursor', 'XCreateBitmapFromData':
+            getattr(x11, function).restype = c_ulong
+        x11.XCreateGC.restype = c_void_p
+        x11.XkbSetDetectableAutoRepeat(display, 1, None)                                      # or else a key that is held down is released again and again
+        get_connection = ctypes.CDLL('libX11-xcb.so.1').XGetXCBConnection
+        get_connection.restype = c_void_p
+        Screen.connection = c_void_p(get_connection(display))
+        Screen.library, Screen.dri3, Screen.shm = ctypes.CDLL('libxcb.so.1'), ctypes.CDLL('libxcb-dri3.so.0'), ctypes.CDLL('libxcb-shm.so.0')
+        Screen.library.xcb_generate_id.restype = c_uint32
+
+        def ask(function, *arguments):
+            call, reply = getattr(self.dri3, function), getattr(self.dri3, function + '_reply')
+            call.restype, reply.restype = c_uint, c_void_p
+            return reply(self.connection, c_uint(call(self.connection, *arguments)), None)
+
+        # in which ways may the GPU store a picture?
+        Screen.modifiers = set()
+        code = [c_int() for _ in range(3)]
+        if not x11.XQueryExtension(display, b'DRI3', *map(byref, code)) or not ask('xcb_dri3_query_version', c_uint32(1), c_uint32(2)):
+            print('this X server has no DRI3, so guests cannot show pictures from the graphics processor', flush=True)
+            return
+        reply = ask('xcb_dri3_get_supported_modifiers', c_uint32(frame.window), c_uint8(24), c_uint8(32))
+        if reply:
+            count = sum((c_uint32 * 2).from_address(reply + 8))
+            Screen.modifiers.update((c_uint64 * count).from_address(reply + 32))
+        if not Screen.modifiers:
+            Screen.modifiers.add((1 << 56) - 1)         # DRM_FORMAT_MOD_INVALID: the driver knows it
+
+    # ---------- wayland ----------
+
+    def send(self, kind, opcode, *arguments):
+        """to the last object of this type, or the one with this number"""
+        number = self.numbers.get(kind) if isinstance(kind, str) else kind
+        if not number:
+            return
+        data = b''.join(struct.pack('=I', len(value)) + value + bytes(-len(value) % 4) if isinstance(value, bytes) else struct.pack('=I', value & 0xffffffff) for value in arguments)
+        self.out += struct.pack('=II', number, 8 + len(data) << 16 | opcode) + data
+        if len(self.out) > 1 << 20:
+            raise ConnectionError('does not read its messages')
+        self.flush()
+
+    def flush(self):
+        try:
+            while self.out:
+                del self.out[:self.sock.send(self.out)]
+        except BlockingIOError:
+            pass
+        except OSError:                                 # it has ended, ready() will notice that
+            self.out.clear()
+        if self.sock in selector.get_map():
+            selector.modify(self.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if self.out else 0), self)
+
+    def ready(self, mask):
+        if mask & selectors.EVENT_WRITE:
+            self.flush()
+        if not mask & selectors.EVENT_READ:
+            return
+        data, fds, _, _ = socket.recv_fds(self.sock, 1 << 16, 253, socket.MSG_CMSG_CLOEXEC)
+        if not data:
+            raise ConnectionError
+        self.fds.extend(fds)
+        self.buffer += data
+        while len(self.buffer) >= 8:
+            number, word = struct.unpack_from('=II', self.buffer)
+            size = word >> 16
+            if size < 8:
+                raise ConnectionError
+            if len(self.buffer) < size:
+                break
+            data, self.buffer = self.buffer[8:size], self.buffer[size:]
+            self.request(number, self.objects.get(number), word & 0xffff, data, struct.unpack(f'={len(data) // 4}I', data))
+
+    def add(self, number, kind):
+        self.objects[number] = kind
+        self.numbers[kind] = number
+
+    def forget(self, number):
+        kind = self.objects.pop(number, None)
+        if self.numbers.get(kind) == number:
+            del self.numbers[kind]
+        self.send(1, 1, number)                         # it can use the number again
+
+    def request(self, number, kind, opcode, data, words):
+        what = kind, opcode
+        if what == ('wl_display', 0):                   # sync
+            self.send(words[0], 0, 0)
+            self.send(1, 1, words[0])
+        elif what == ('wl_display', 1):                 # get_registry
+            self.add(words[0], 'wl_registry')
+            for name, (interface, version) in enumerate(self.SERVES.items(), 1):
+                self.send('wl_registry', 0, name, interface + b'\0', version)
+        elif what == ('wl_registry', 0):                # bind
+            interface = data[8:8 + words[1] - 1].decode()
+            self.add(words[-1], interface)
+            if interface == 'wl_seat':
+                self.send('wl_seat', 0, 3)              # it has a mouse and a keyboard
+            elif interface == 'zwp_linux_dmabuf_v1':
+                for format in b'XR24', b'AR24':
+                    for modifier in self.modifiers:
+                        self.send(interface, 1, *struct.unpack('=I', format), modifier >> 32, modifier)
+        elif what == ('wl_compositor', 0):
+            self.add(words[0], 'wl_surface')
+        elif what == ('xdg_wm_base', 2):
+            self.add(words[0], 'xdg_surface')
+        elif what == ('xdg_surface', 1):
+            self.add(words[0], 'xdg_toplevel')
+        elif what == ('xdg_toplevel', 3):               # set_app_id
+            frame.set_mode(data[4:4 + words[0] - 1].decode(errors='replace').partition(':')[2])
+        elif kind == 'wl_seat':
+            self.add(words[0], 'wl_keyboard' if opcode else 'wl_pointer')
+        elif what in (('wl_pointer', 1), ('wl_keyboard', 0)):
+            self.forget(number)
+        elif what == ('wl_shm', 0):                     # create_pool
+            pool = self.pools[words[0]] = self.library.xcb_generate_id(self.connection)
+            self.add(words[0], 'wl_shm_pool')
+            self.shm.xcb_shm_attach_fd(self.connection, c_uint32(pool), c_int32(self.fds.popleft()), c_uint8(1))    # closes it
+        elif what == ('wl_shm_pool', 0):
+            new, offset, wide, high, stride, _ = words
+            self.add(new, 'wl_buffer')
+            self.pictures[new] = 'pool', self.pools[number], offset, wide, high, stride
+        elif what == ('zwp_linux_dmabuf_v1', 1):
+            self.add(words[0], 'zwp_linux_buffer_params_v1')
+        elif what == ('zwp_linux_buffer_params_v1', 0):
+            self.forget(number)
+            while self.planes:
+                os.close(self.planes.pop()[0])
+        elif what == ('zwp_linux_buffer_params_v1', 1):
+            self.planes.append((self.fds.popleft(), *words))
+        elif what == ('zwp_linux_buffer_params_v1', 3):
+            self.add(words[0], 'wl_buffer')
+            self.pictures[words[0]] = 'pixmap', self.make_pixmap(words[1], words[2]), 0, words[1], words[2], 0
+        elif kind == 'wl_buffer':                       # destroy
+            what, value, *_ = self.pictures.pop(number)
+            if what == 'pixmap':
+                x11.XFreePixmap(display, c_ulong(value))
+            if self.shown == number:
+                self.shown = None
+            self.forget(number)
+        elif what == ('wl_surface', 1):
+            self.attached = words[0]
+        elif what == ('wl_surface', 3):
+            self.callbacks.append(words[0])
+        elif what == ('wl_surface', 6):
+            self.commit()
+
+    def make_pixmap(self, wide, high):
+        """give the memory of a picture to the X server"""
+        planes, self.planes = sorted(self.planes, key=lambda plane: plane[1]), []
+        pixmap = self.library.xcb_generate_id(self.connection)
+        places = [value for _, _, offset, stride, _, _ in planes for value in (stride, offset)] + [0] * 8
+        self.dri3.xcb_dri3_pixmap_from_buffers(self.connection, c_uint32(pixmap), c_uint32(self.window), c_uint8(len(planes)), c_uint16(wide), c_uint16(high), *map(c_uint32, places[:8]),
+                                               c_uint8(24), c_uint8(32), c_uint64(planes[0][4] << 32 | planes[0][5]), (c_int32 * len(planes))(*(plane[0] for plane in planes)))       # closes them
+        return pixmap
+
+    def commit(self):
+        if self.attached:
+            self.shown, self.attached = self.attached, None
+            self.draw()
+            if self.window not in frame.inside:
+                x11.XMapWindow(display, c_ulong(self.window))
+                print('a new desktop or login screen uses the window', flush=True)
+            x11.XSync(display, 0)                       # wait for the copy, because the desktop will use this memory again
+        elif not self.serial:                           # the first one asks for the size
+            self.configure()
+
+    def draw(self):
+        if self.shown not in self.pictures:
+            return
+        kind, value, offset, wide, high, stride = self.pictures[self.shown]
+        if kind == 'pixmap':
+            x11.XCopyArea(display, c_ulong(value), c_ulong(self.window), self.context, 0, 0, wide, high, 0, 0)
+        else:
+            x11.XFlushGC(display, self.context)
+            self.shm.xcb_shm_put_image(self.connection, c_uint32(self.window), c_uint32(x11.XGContextFromGC(self.context)), c_uint16(stride // 4), c_uint16(high), c_uint16(0), c_uint16(0),
+                                       c_uint16(wide), c_uint16(high), c_int16(0), c_int16(0), c_uint8(24), c_uint8(2), c_uint8(0), c_uint32(value), c_uint32(offset))
+
+    def next_frame(self):
+        """tell the desktop to draw again, at most 60 times per second. Returns how many seconds are left until then"""
+        if not self.callbacks:
+            return None
+        now = time.monotonic()
+        if now < self.last_frame + 1 / 60:
+            return self.last_frame + 1 / 60 - now
+        self.last_frame = now
+        callbacks, self.callbacks = self.callbacks, []
+        for number in callbacks:
+            self.send(number, 0, int(now * 1000))
+            self.send(1, 1, number)
+
+    # ---------- the window ----------
+
+    def configure(self):
+        self.serial += 1
+        self.send('xdg_toplevel', 0, *self.size, b'')
+        self.send('xdg_surface', 0, self.serial)
+
+    def resize(self, *size):
+        if self.serial and [*size] != [*self.size]:
+            self.size = size
+            self.configure()
+
+    def input(self, kind, event):
+        numbers = struct.unpack_from('=14i', event, 7 * 8)                                    # time, x, y, x and y on the screen, state, key or button
+        moment, x, y, code = numbers[0], numbers[2] << 8, numbers[3] << 8, numbers[7]
+        self.serial += 1
+        if kind == EXPOSE:
+            self.draw()
+        elif kind in (KEY, KEY_UP):
+            self.send('wl_keyboard', 3, self.serial, moment, code - 8, kind == KEY)
+        elif kind == FOCUS:
+            self.send('wl_keyboard', 1, self.serial, self.numbers.get('wl_surface', 0), b'')
+        elif kind == FOCUS_LOST:
+            self.send('wl_keyboard', 2, self.serial, self.numbers.get('wl_surface', 0))
+        else:
+            if kind == ENTER:
+                self.send('wl_pointer', 0, self.serial, self.numbers.get('wl_surface', 0), x, y)
+            elif kind == LEAVE:
+                self.send('wl_pointer', 1, self.serial, self.numbers.get('wl_surface', 0))
+            elif kind == MOTION:
+                self.send('wl_pointer', 2, moment, x, y)
+            elif code in self.BUTTONS:
+                self.send('wl_pointer', 3, self.serial, moment, self.BUTTONS[code], kind == BUTTON)
+            elif code in self.WHEEL and kind == BUTTON:
+                direction, steps = self.WHEEL[code]
+                self.send('wl_pointer', 6, 0)
+                self.send('wl_pointer', 4, moment, direction, steps * 15 << 8)
+            self.send('wl_pointer', 5)
+
+    def close(self):
+        selector.unregister(self.sock)
+        self.sock.close()
+        for fd in [*self.fds, *(plane[0] for plane in self.planes)]:
+            os.close(fd)
+        for kind, value, *_ in self.pictures.values():
+            if kind == 'pixmap':
+                x11.XFreePixmap(display, c_ulong(value))
+        for pool in self.pools.values():
+            self.shm.xcb_shm_detach(self.connection, c_uint32(pool))
+        del frame.screens[self.window]
+        x11.XFreeGC(display, self.context)
+        x11.XDestroyWindow(display, c_ulong(self.window))
+        x11.XFlush(display)
+
+class Caller:
+    """somebody from the guest who did not say anything yet"""
+    def __init__(self, sock):
+        self.sock = sock
+        selector.register(sock, selectors.EVENT_READ, self)
+
+    def ready(self, mask):
+        first = self.sock.recv(1, socket.MSG_PEEK)
+        selector.unregister(self.sock)
+        if first in (b'l', b'B'):                       # the first message to an X server says which byte order the program has
+            connect(self.sock)
+        elif first:
+            Screen(self.sock)
+        else:
+            self.sock.close()
+
+    def close(self):
+        self.sock.close()
+
+def connect(sock):
+    """a program of the guest wants to talk to the X server"""
+    guest, host = Side(sock), Side(socket.socket(socket.AF_UNIX))
+    host.sock.setblocking(True)
+    host.sock.connect('/tmp/.X11-unix/X' + re.search(r':(\d+)', os.environ['DISPLAY'])[1])
+    host.sock.setblocking(False)
+    guest.other, host.other, guest.change = host, guest, Requests()
+    for side in guest, host:
+        selector.register(side.sock, selectors.EVENT_READ, side)
+
+def opens_gpu():
+    """does the X server tell programs which graphics processor to use? The compositors made with wlroots (labwc) cannot open a window otherwise. The driver from NVIDIA refuses it"""
+    try:
+        get_connection, dri3 = ctypes.CDLL('libX11-xcb.so.1').XGetXCBConnection, ctypes.CDLL('libxcb-dri3.so.0')
+    except OSError:
+        return False
+    get_connection.restype = dri3.xcb_dri3_open_reply.restype = c_void_p
+    dri3.xcb_dri3_open.restype = c_uint
+    dri3.xcb_dri3_open_reply_fds.restype = ctypes.POINTER(c_int)
+    if not x11.XQueryExtension(display, b'DRI3', *(byref(c_int()) for _ in range(3))):
+        return False
+    connection = c_void_p(get_connection(display))
+    reply = dri3.xcb_dri3_open_reply(connection, c_uint(dri3.xcb_dri3_open(connection, c_uint32(root), c_uint32(0))), None)
+    if reply:
+        os.close(dri3.xcb_dri3_open_reply_fds(connection, c_void_p(reply))[0])
+    return bool(reply)
+
+frame, listener = Frame(), None
+if len(sys.argv) > 4:
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(sys.argv[4])
+    os.chmod(sys.argv[4], 0o666)
+    listener.listen(16)
+    selector.register(listener, selectors.EVENT_READ, listener)
+selector.register(x11.XConnectionNumber(display), selectors.EVENT_READ, frame)
+if listener and not opens_gpu():
+    print('no wlroots', flush=True)
+if not x11.XQueryExtension(display, b'DRI3', *(byref(c_int()) for _ in range(3))):
+    print('no gpu', flush=True)
+print(f'window {frame.window}', flush=True)
+while True:
+    frame.update()
+    gone = set()
+    waits = [wait for wait in (screen.next_frame() for screen in [*frame.screens.values()]) if wait is not None]
+    if frame.maximize_at:
+        waits.append(max(0, frame.maximize_at - time.monotonic()))
+        if not waits[-1]:
+            frame.set_maximized()
+    for key, mask in selector.select(min(waits, default=None)):
+        if key.data is listener:
+            Caller(listener.accept()[0])
+        elif key.data is not frame and key.data not in gone:
+            try:
+                key.data.ready(mask)
+            except OSError:                             # one of them has ended
+                gone.update((key.data, getattr(key.data, 'other', None)))
+                key.data.close()

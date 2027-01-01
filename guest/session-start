@@ -1,0 +1,256 @@
+#!/bin/bash
+#runs inside the guest instead of its login manager, if that is not lightdm: start the desktop of the first user in a window on the host
+#login managers insist on a real screen, but greetd, sddm, plasmalogin and gdm can be told to use a window. Without one of those, the desktop is started directly
+. /run/vdesktop/config
+
+error() { #show the reason on the console, because the user cannot see the log
+  echo -e "\n\e[91m$1\e[0m\n" | tee /dev/console
+  sleep infinity
+}
+
+get_value() { #output the value of $1 in the session file $2
+  sed -n "s/^$1=//p" "$2" | head -n1
+}
+
+gnome_window() { #output how gnome-shell can open a window. It gets a monitor from fake-screen.c and runs like on a real computer. If that library is missing, it needs an option: new versions have a developer mode, which comes with mutter-devkit. Versions before 49 can use an X server
+  if [ -f /run/vdesktop/fake-screen.so ] && grep -qs TakeDevice /usr/lib/*/libmutter-*.so.? /usr/lib64/libmutter-*.so.? ;then
+    echo fake-screen
+  elif compgen -G '/usr/libexec/mutter-devkit' >/dev/null || compgen -G '/usr/lib/*/mutter-devkit' >/dev/null ;then
+    echo --devkit
+  elif ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null && grep -qs 'Run as a nested compositor' /usr/lib/*/libmutter-*.so.? /usr/lib64/libmutter-*.so.? ;then
+    echo --nested
+  fi
+}
+
+new_gdm() { #does gdm start its login screen like a normal session? Older versions start gnome-shell in several ways, so there the program itself has to be replaced, see below
+  compgen -G '/usr/share/gdm/greeter/wayland-sessions/*.desktop' >/dev/null
+}
+
+can_nest() { #is this wayland session able to run in a window? $1: session file
+  case "$(get_value Exec "$1")" in
+    *gnome*|*ubuntu*) [ ! -z "$(gnome_window)" ] ;;
+    *) true ;;
+  esac
+}
+
+choose_session() { #set session to the .desktop file of the best session, and type to wayland or x11
+  local favorite file same
+  #what the user chose last time. sddm has its own file for this, and stores the full path. Its automatic login has a setting for this too
+  favorite="$( (get_sddm Session; sed -n 's/^X\?Session=//p' "/var/lib/AccountsService/users/$USERNAME" /var/lib/sddm/state.conf 2>/dev/null) | grep . | head -n1)"
+  favorite="$(basename "$favorite" .desktop)"
+  #without a GPU, X11 is faster, because then the X server on the host does the drawing. But systems with greetd are made for wayland
+  for file in "/usr/share/wayland-sessions/$favorite.desktop" /usr/share/wayland-sessions/*.desktop ;do
+    [ ! -z "$greetd_config" ] || compgen -G '/dev/dri/renderD*' >/dev/null || ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null || break
+    [ -f "$file" ] && can_nest "$file" && session="$file" && type=wayland && return 0
+  done
+  #the same desktop can have another name there, like plasma and plasmax11
+  same="$(grep -lsx "DesktopNames=$(get_value DesktopNames "/usr/share/wayland-sessions/$favorite.desktop" 2>/dev/null)" /usr/share/xsessions/*.desktop | head -n1)"
+  for file in "/usr/share/xsessions/$favorite.desktop" "$same" /etc/alternatives/x-session-manager /usr/share/xsessions/*.desktop ;do
+    #one of lightdm only has the word 'default' instead of a program
+    [ -f "$file" ] && [[ "$file" == *.desktop ]] && command -v "$(get_value Exec "$file" | awk '{print $1}')" >/dev/null && session="$file" && type=x11 && return 0
+  done
+  return 1
+}
+
+start_greetd() { #greetd is a login manager that can do without a real screen, so its own login screen works in a window
+  local folder=/run/vdesktop-sessions file
+  #the login screen offers these sessions. They need session-wrapper too, and X11 sessions would need a real screen
+  mkdir -p $folder/{wayland,x11}
+  for file in /usr/share/wayland-sessions/*.desktop ;do
+    can_nest "$file" && sed 's+^Exec=+&/run/vdesktop/session-wrapper +' "$file" > "$folder/wayland/$(basename "$file")"
+  done
+  mount --bind $folder/wayland /usr/share/wayland-sessions
+  [ -d /usr/share/xsessions ] && mount --bind $folder/x11 /usr/share/xsessions
+  
+  #the login screen, and the automatic login if this system has one
+  awk '/^ *\[/ {section = $1}
+    section == "[terminal]" && /^ *vt *=/ {$0 = "vt = \"none\""}
+    (section == "[default_session]" || section == "[initial_session]") && /^ *command *=/ {sub(/= *["'\'']/, "&env XDG_SESSION_TYPE=wayland /run/vdesktop/session-wrapper ")}
+    {print}' "$greetd_config" > /run/vdesktop-greetd.toml
+  export XDG_SESSION_TYPE=wayland #for logind
+  touch /run/vdesktop-login-screen
+  exec greetd --config /run/vdesktop-greetd.toml
+}
+
+get_sddm() { #output the value of $1 in the automatic login settings of sddm. It reads the files in this order, and the last value counts
+  cat /usr/lib/sddm/sddm.conf.d/*.conf /etc/sddm.conf.d/*.conf /etc/sddm.conf 2>/dev/null | sed -n '/^ *\[/h ; G ; s/^ *'"$1"' *= *\(.*\)\n *\[Autologin\].*/\1/p' | tail -n1
+}
+
+run_session() { #start the desktop of $USERNAME and wait until it ends
+  systemd-run --quiet --wait --collect --unit=vdesktop-session --property=PAMName=login --property=WorkingDirectory="~" --property=User="$USERNAME" --property=StandardOutput=journal \
+    "${environment[@]/#/--setenv=}" /run/vdesktop/session-wrapper "$command"
+}
+
+start_sddm() { #sddm can show its login screen with a wayland compositor, and that one opens a window
+  mkdir -p /run/vdesktop-sessions/x11
+  [ -f /etc/sddm.conf ] || touch /etc/sddm.conf
+  #sddm reads this file last, and the last value counts. Who is logged in automatically is up to the guest. X11 sessions would need a real screen
+  (cat /etc/sddm.conf
+  echo "
+[General]
+DisplayServer=wayland
+GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell,XDG_RUNTIME_DIR=/run/vdesktop-sddm
+[Wayland]
+CompositorCommand=/run/vdesktop/session-wrapper kwin_wayland --no-lockscreen --no-global-shortcuts --locale1
+SessionCommand=/run/vdesktop/session-wrapper
+[X11]
+SessionDir=/run/vdesktop-sessions/x11
+[Autologin]
+User=") > /run/vdesktop-sddm.conf
+  touch /run/vdesktop-login-screen
+  #sddm 0.21.0 claims virtual terminal 1, and then logind refuses the session, because containers have none. (newer versions check that)
+  #the login screen only misses its XDG_RUNTIME_DIR, so give it one. The automatic login misses more, so do that here, and let sddm show the login screen after the logout
+  install -d -m 700 -o sddm /run/vdesktop-sddm
+  if [ ! -z "$(get_sddm User)" ];then
+    USERNAME="$(get_sddm User)"
+    run_session
+  fi
+  mount --bind /run/vdesktop-sddm.conf /etc/sddm.conf
+  exec sddm
+}
+
+start_plasmalogin() { #the successor of sddm. Its login screen is a service of a user, with kwin as the compositor. The first-run setup of KDE is started by an automatic login
+  local unit=plasma-login-kwin_wayland.service
+  mkdir -p "/run/systemd/user/$unit.d"
+  echo "[Service]
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=greeter
+ExecStart=
+$(grep '^ExecStart=' "/usr/lib/systemd/user/$unit" | sed 's+=+&/run/vdesktop/session-wrapper +')" > "/run/systemd/user/$unit.d/vdesktop.conf"
+  #every desktop is started with this script. The login screen too, but there only kwin may see the window of vdesktop: its other programs crash without kwin
+  local script #fedora has it in /etc
+  for script in /etc/plasmalogin/wayland-session /usr/share/plasmalogin/scripts/wayland-session ;do
+    [ -f "$script" ] && break
+  done
+  cp -p "$script" /run/vdesktop-wayland-session
+  echo '#!/bin/sh
+[ "$(id -un)" = plasmalogin ] && exec /run/vdesktop-wayland-session "$@"
+exec /run/vdesktop/session-wrapper /run/vdesktop-wayland-session "$@"' > /run/vdesktop-wayland-wrapper
+  chmod +x /run/vdesktop-wayland-wrapper
+  mount --bind /run/vdesktop-wayland-wrapper "$script"
+  touch /run/vdesktop-login-screen
+  exec plasmalogin
+}
+
+has_gdm() { #is this system able to show the login screen of gdm in a window?
+  [[ "$DISPLAY_MANAGER" == gdm*.service ]] || return 1
+  case "$(gnome_window)" in
+    fake-screen|--nested) true ;;
+    --devkit) new_gdm ;;
+    *) false ;;
+  esac
+}
+
+start_gdm() { #gdm shows its login screen with gnome-shell, and that one opens a window, just like the desktop
+  local file program='/mutter-devkit|vdesktop-gnome-shell '
+  [ "$(gnome_window)" == fake-screen ] && new_gdm && program='/gnome-shell( |$)'
+  mkdir -p /run/vdesktop-sessions/{wayland,x11}
+  for file in /usr/share/wayland-sessions/*.desktop ;do
+    can_nest "$file" && sed 's+^Exec=+&/run/vdesktop/session-wrapper +' "$file" > "/run/vdesktop-sessions/wayland/$(basename "$file")"
+  done
+  mount --bind /run/vdesktop-sessions/wayland /usr/share/wayland-sessions
+  [ -d /usr/share/xsessions ] && mount --bind /run/vdesktop-sessions/x11 /usr/share/xsessions
+  touch /run/vdesktop-login-screen
+  #gdm ends the login screen when the desktop gets its own virtual terminal. Containers have none, so do it here. Otherwise gdm would not open a new one after the logout
+  #do that when the desktop is about to open its window: before that, gdm would end the desktop too. The class of root is user-early
+  while sleep 0.5 ;do
+    #skip the pipes that systemd has in there, reading those never ends
+    users="$(grep -D skip -lsxE 'CLASS=user(-early)?' /run/systemd/sessions/* | xargs -r sed -sn 's/^UID=//p' | paste -sd,)"
+    #emulators change the names of programs, so look at the whole command
+    [ ! -z "$users" ] && pgrep -u "$users" -f "$program" >/dev/null || continue
+    for file in $(grep -D skip -lsx CLASS=greeter /run/systemd/sessions/*) ;do
+      grep -qx STATE=closing "$file" || loginctl terminate-session "$(basename "$file")"
+    done
+  done &
+  #gdm opens a new login screen again and again while its own virtual terminal is active: 1, or 7 on opensuse. This file is about the terminals of the host, so show a number that is neither
+  echo tty63 > /run/vdesktop-active-tty
+  mount --bind /run/vdesktop-active-tty /sys/class/tty/tty0/active
+  [ -x /usr/share/gdm/generate-config ] && /usr/share/gdm/generate-config
+  exec "$(command -v gdm3 || command -v gdm)"
+}
+
+#from the functions above, if this service was restarted
+umount /usr/share/{wayland-,x}sessions /sys/class/tty/tty0/active /etc/sddm.conf /etc/plasmalogin/wayland-session /usr/share/plasmalogin/scripts/wayland-session 2>/dev/null
+
+#does this system use greetd, and with which settings?
+greetd_config="$(cat {/lib,/usr/lib,/etc}/systemd/system/"$DISPLAY_MANAGER"{,.d/*.conf} 2>/dev/null | grep '^ExecStart=.*greetd' | tail -n1 | sed 's/^/ /')"
+if [ ! -z "$greetd_config" ];then
+  [[ "$greetd_config" =~ \ (-c|--config)[\ =]+([^ ]+) ]] && greetd_config="${BASH_REMATCH[2]}" || greetd_config=/etc/greetd/config.toml
+fi
+
+[ "$DISPLAY_MANAGER" == plasmalogin.service ] && start_plasmalogin
+
+#who gets the desktop if the login screen cannot be shown: the user that this system logs in automatically, or the first one
+[ -z "$USERNAME" ] && USERNAME="$(sed -n 's/^ *\(AutomaticLogin\|User\) *= *//p' /etc/gdm3/{custom,daemon}.conf /etc/gdm/custom.conf /etc/sddm.conf /etc/sddm.conf.d/*.conf 2>/dev/null | grep . | tail -n1)"
+[ -z "$USERNAME" ] && USERNAME="$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ "/(nologin|false)$" {print $3, $1}' | sort -n | sed -n '1s/.* //p')"
+[ -z "$USERNAME" ] && [ ! -z "$greetd_config" ] && start_greetd
+[ -z "$USERNAME" ] && ! has_gdm && error "This system has no user yet, and its setup program cannot run in a container. Create a user here with: adduser --uid 1000 <name>\nThen run: systemctl restart display-manager"
+if ! choose_session ;then
+  [ -x /usr/bin/gnome-shell ] && error "The GNOME desktop needs one more package to run in a window. Install it here:\n  apt update && apt install mutter-dev-bin\nThen run: systemctl restart display-manager"
+  error "Found no desktop session that can run in a window"
+fi
+command="$(get_value Exec "$session")"
+desktop="$(get_value DesktopNames "$session" | sed 's/;$// ; s/;/:/g')"
+echo "Starting $session for $USERNAME: $command"
+
+environment=(XDG_SEAT=seat0 XDG_VTNR=0 XDG_SESSION_TYPE="$type" XDG_SESSION_CLASS=user XDG_CURRENT_DESKTOP="${desktop:-$(basename "$session" .desktop)}"
+  XDG_SESSION_DESKTOP="$(basename "$session" .desktop)" DESKTOP_SESSION="$(basename "$session" .desktop)")
+
+start_xephyr() { #ask the host for a Xephyr window. (see window_watch in vdesktop)
+  [ -S "/tmp/.X11-unix/X$X_DISPLAY" ] || touch /run/vdesktop/xserver-wanted
+  while [ ! -S "/tmp/.X11-unix/X$X_DISPLAY" ];do
+    sleep 0.2
+  done
+}
+
+window_flag="$(gnome_window)"
+if can_nest "$session" && ( [ "$window_flag" == --nested ] || ( [ "$window_flag" == fake-screen ] && ! new_gdm ) ) ;then
+  touch /run/vdesktop-gnome-shell
+  if [ "$window_flag" == --nested ];then
+    echo wayland > /run/vdesktop/xserver-noshm
+    start_xephyr
+  fi
+  #private, or else the wrapper would cover this one too
+  mountpoint -q /usr/bin/gnome-shell || mount --bind --make-private /usr/bin/gnome-shell /run/vdesktop-gnome-shell
+  echo '#!/bin/sh
+case "$*" in
+  *--version*|*--help*|*--list-modes*) exec /run/vdesktop-gnome-shell "$@" ;;
+esac
+'"$([ "$window_flag" == fake-screen ] && echo 'exec env LD_PRELOAD=/run/vdesktop/fake-screen.so /run/vdesktop-gnome-shell --wayland "$@"')"'
+unset WAYLAND_DISPLAY
+export DISPLAY=:'"$X_DISPLAY"' MUTTER_DEBUG_DUMMY_MODE_SPECS="$(grep x /run/vdesktop/screen-size || echo 1280x720)"
+#without a GPU, gtk programs are faster if they do not use opengl. In an emulator, opengl even crashes Xwayland
+[ -e /dev/dri ] || export GDK_DISABLE=gl,vulkan GSK_RENDERER=cairo
+#the usual CPU driver of mesa only draws the part that gnome says has changed, and here gnome is wrong about it: everything below line 480 stays black. This one draws everything
+icd="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n1)"
+[ -e /dev/dri ] || [ -z "$icd" ] || export MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_ALWAYS_SOFTWARE=1 VK_DRIVER_FILES="$icd"
+exec /run/vdesktop-gnome-shell --wayland "$@" --nested' > /run/vdesktop-gnome-shell-window
+  chmod +x /run/vdesktop-gnome-shell-window
+  mountpoint -q /usr/bin/gnome-shell || mount --bind /run/vdesktop-gnome-shell-window /usr/bin/gnome-shell
+fi
+for unit in /usr/lib/systemd/user/org.gnome.Shell@*.service ;do
+  [ -f "$unit" ] && [[ "$window_flag" == --devkit || "$window_flag" == fake-screen ]] && can_nest "$session" || continue
+  #the window gets its picture through pipewire, which normally does not run for root
+  for file in pipewire.service pipewire.socket ;do
+    mkdir -p "/run/systemd/user/$file.d"
+    echo -e "[Unit]\nConditionUser=" > "/run/systemd/user/$file.d/vdesktop.conf"
+  done
+  #if the window is closed, gnome-shell exits but the session does not. $$ is how systemd files spell $
+  mkdir -p "/run/systemd/user/$(basename "$unit").d"
+  echo "[Service]
+Environment=$([ "$window_flag" == --devkit ] && echo WAYLAND_DISPLAY=/run/vdesktop/wayland.sock || echo LD_PRELOAD=/run/vdesktop/fake-screen.so)
+ExecStart=
+$(grep '^ExecStart=' "$unit")$([ "$window_flag" == --devkit ] && echo ' --devkit')
+ExecStopPost=/bin/sh -c '[ -f /run/vdesktop-login-screen ] || [ \"\$\$(systemctl is-system-running)\" = stopping ] || echo closed > /run/vdesktop/window-closed'" > "/run/systemd/user/$(basename "$unit").d/vdesktop.conf"
+done
+
+[ $type == wayland ] && [ ! -z "$greetd_config" ] && start_greetd
+#older versions of sddm need a real X server for the login screen
+[ $type == wayland ] && [ "$DISPLAY_MANAGER" == sddm.service ] && command -v kwin_wayland >/dev/null && [ ! -z "$(find /usr/lib* -name sddm-helper-start-wayland 2>/dev/null)" ] && start_sddm
+
+[ $type == wayland ] && has_gdm && start_gdm
+
+if [ $type == x11 ];then
+  start_xephyr
+  environment+=(DISPLAY=":$X_DISPLAY")
+fi
+run_session

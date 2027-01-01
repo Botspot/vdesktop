@@ -1,0 +1,12 @@
+#!/bin/sh
+#Raspberry Pi OS Bullseye asks the firmware how much memory the computer has, and uses mutter from 2 GB on. A guest has no access to the firmware, so answer that one question
+if [ "$*" = "get_config total_mem" ];then
+  #the kernel keeps a part for itself: 7951 of 8192. So round up to the next power of two
+  awk '/^MemTotal/ {total = 512; while (total * 1024 < $2) total *= 2; print "total_mem=" total}' /proc/meminfo
+  exit
+fi
+for program in /usr/bin/vcgencmd /opt/vc/bin/vcgencmd ;do
+  [ ! -x $program ] || exec $program "$@"
+done
+echo "$0: this system has no vcgencmd" >&2
+exit 127

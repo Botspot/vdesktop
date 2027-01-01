@@ -1,0 +1,45 @@
+#!/bin/sh
+#runs inside the guest every time lightdm is about to start: write the lightdm settings that make it work without a real screen
+#lightdm reads this folder because of XDG_CONFIG_DIRS, and the guest's own /etc/lightdm/lightdm.conf still has the last word
+. /run/vdesktop/config
+
+mkdir -p /run/vdesktop/xdg/lightdm/lightdm.conf.d
+conf=/run/vdesktop/xdg/lightdm/lightdm.conf.d/99-vdesktop.conf
+
+#logind never calls a seat graphical in a container, so lightdm would wait forever
+#the display number must be one that the host does not use, because abstract X sockets are shared with the host
+#lock-memory: containers may not lock memory, and then lightdm crashes as soon as somebody types a password
+echo "[LightDM]
+lock-memory=false
+logind-check-graphical=false
+minimum-display-number=$X_DISPLAY
+
+[Seat:*]
+session-wrapper=/run/vdesktop/session-wrapper
+greeter-wrapper=/run/vdesktop/session-wrapper
+xserver-command=/run/vdesktop/xserver" > "$conf"
+
+#artix sets this in its own file, which counts more
+if grep -qs '^ *logind-check-graphical *= *true' /etc/lightdm/lightdm.conf ;then
+  sed 's/^ *logind-check-graphical *=.*/logind-check-graphical=false/' /etc/lightdm/lightdm.conf > /run/vdesktop-lightdm.conf
+  mount --bind /run/vdesktop-lightdm.conf /etc/lightdm/lightdm.conf
+fi
+
+replace_wayland() { #put X11 sessions into folder $2 that have the names of the wayland sessions in $1. $3: where the X11 sessions are. $4: name of the setting for lightdm
+  mkdir -p "$2"
+  for file in "$1"/*.desktop ;do
+    name="$(basename "$file" .desktop)"
+    #rpd-labwc becomes rpd-x, pi-greeter-labwc becomes pi-greeter-x
+    for new in "$3/${name%-*}-x.desktop" "$3/${name%-*}.desktop" ;do
+      [ -f "$new" ] && [ "$new" != "$file" ] && cp "$new" "$2/$name.desktop" && break
+    done
+  done
+  sed -i "s#^lock-memory=.*#&\n$4=$2:/usr/share/lightdm/$(basename "$2"):$3:$1#" "$conf"
+}
+#without a GPU, the labwc of raspberry pi os cannot open a window. (raspberry pi removed a picture format from the part of wlroots that draws with the CPU)
+#the same if the X server of the host does not take pictures from the GPU, like the one with the driver from NVIDIA. (see opens_gpu in window-frame)
+if ! ls /dev/dri/renderD* >/dev/null 2>&1 || [ "$HOST_WLROOTS" = no ];then
+  replace_wayland /usr/share/wayland-sessions /run/vdesktop/xdg/sessions /usr/share/xsessions sessions-directory
+  replace_wayland /usr/share/xgreeters /run/vdesktop/xdg/greeters /usr/share/xgreeters greeters-directory
+fi
+exit 0

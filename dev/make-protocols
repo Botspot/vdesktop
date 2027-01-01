@@ -1,0 +1,39 @@
+#!/usr/bin/python3 -I
+"""Write window-relay.protocols: what the messages of the wayland protocols look like, in a form that is quick to read.
+usage: make-protocols file.xml... > window-relay.protocols        (the files of the packages libwayland-dev and wayland-protocols, and those of mesa and KDE)
+Guests cannot see protocols that are not in PROTOCOLS. Leave out those that show or control other windows of the host."""
+import sys
+import xml.etree.ElementTree as xml
+
+PROTOCOLS = """wayland xdg_shell presentation_time linux_dmabuf_v1 drm viewporter fractional_scale_v1 xdg_decoration_unstable_v1 server_decoration single_pixel_buffer_v1 cursor_shape_v1
+    pointer_gestures_unstable_v1 relative_pointer_unstable_v1 pointer_constraints_unstable_v1 keyboard_shortcuts_inhibit_unstable_v1 tablet_v2 wp_primary_selection_unstable_v1
+    idle_inhibit_unstable_v1 linux_drm_syncobj_v1 tearing_control_v1 content_type_v1 xdg_output_unstable_v1 xdg_activation_v1 text_input_unstable_v3""".split()
+TYPES = dict(int='i', uint='u', fixed='i', string='s', array='a', fd='h', object='o', new_id='n')
+
+print('#written by dev/make-protocols\n#interface: name version\n#message: r (request) or e (event), ! if it deletes the object, name, first version, arguments')
+print('#arguments: i number, u positive number, s string, a array, h file descriptor, o object, n:interface new object. Sizes are called width and height')
+missing = set(PROTOCOLS)
+for path in sys.argv[1:]:
+    protocol = xml.parse(path).getroot()
+    if protocol.get('name') not in missing:
+        continue
+    missing.remove(protocol.get('name'))
+    for interface in protocol.iter('interface'):
+        print(interface.get('name'), interface.get('version'))
+        for message in interface:
+            if message.tag not in ('request', 'event'):
+                continue
+            arguments = []
+            for arg in message.iter('arg'):
+                kind = TYPES[arg.get('type')]
+                if kind == 'n' and not arg.get('interface'):
+                    arguments += ['s', 'u', 'n']        # wl_registry.bind
+                elif kind == 'n':
+                    arguments.append('n:' + arg.get('interface'))
+                elif arg.get('name') in ('width', 'height'):
+                    arguments.append(arg.get('name'))
+                else:
+                    arguments.append(kind)
+            print('', message.tag[0] + ('!' if message.get('type') == 'destructor' else ''), message.get('name'), message.get('since', '1'), *arguments)
+if missing:
+    sys.exit(f'Not found: {" ".join(missing)}')

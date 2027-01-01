@@ -1,0 +1,536 @@
+#!/usr/bin/python3 -I
+#boot an image from a web server: vdesktop mounts it as a drive, and only the parts that are read get downloaded
+#netboot prepare URL FOLDER   find out what the server has, and output the name of the image file in FOLDER. Downloads everything if its compression does not allow reading single parts
+#netboot probe URL            output a sentence about how much of this image has to be downloaded before it can boot. Downloads nothing but its list of blocks
+#netboot serve IMAGE SOCKET   serve the image as a read-only nbd drive in the background, with its messages in IMAGE.log. Outputs the process id
+#netboot finish IMAGE         download everything that is still missing
+#
+#IMAGE is a file with holes where nothing was read yet. IMAGE.netboot says where it comes from. IMAGE.map has one byte for every block, 1 if it was downloaded.
+#Once everything is there, the map is removed and IMAGE is a normal image
+import bisect, bz2, fcntl, http.client, io, itertools, json, lzma, os, re, shutil, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, zipfile, zlib
+from concurrent.futures import ThreadPoolExecutor
+
+CHUNK = 1 << 20                                         #uncompressed images are downloaded in pieces of this size
+BIG_BLOCK = 32 << 20                                    #if the blocks of an .xz are bigger, a few small reads need so much that it is faster to download everything first
+MEMORY = os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') // 2 #for unpacking several blocks at once
+SLICE = 8 << 10                                         #a few compressed bytes can become gigabytes of zeros, so only unpack this much at once
+GIVE_UP = 300                                           #seconds without an answer. The guest waits that long
+HEADERS = {'User-Agent': 'vdesktop', 'Accept-Encoding': 'identity'}
+IMAGE_NAME = re.compile(r'\.(img|iso|raw|qcow2)(\.(xz|gz|bz2|zst|zip))?$', re.I)
+
+def fail(message):
+    sys.exit(f'\033[91m{message}\033[0m')
+
+def progress(have, total, what='Downloading'):
+    if sys.stderr.isatty() and time.time() - progress.last > 0.5:
+        progress.last = time.time()
+        print(f'\r{what}: {have/1e6:.0f} of {total/1e6:.0f} MB ' if total else f'\r{what}: {have/1e6:.0f} MB ', end='', file=sys.stderr, flush=True)
+progress.last = 0
+
+class Source:
+    """a file on a web server"""
+    def __init__(self, url, final=None, size=None, tag=None):
+        self.url, self.final, self.size, self.tag = url, final, size, tag
+        self.local, self.lock, self.downloaded = threading.local(), threading.Lock(), 0
+        self.ranges, self.name = True, ''
+
+    def ask(self, url):
+        """follow the redirects of url. Returns the address, size and tag of the file, and whether the server can send parts of it"""
+        with urllib.request.urlopen(urllib.request.Request(url, headers={**HEADERS, 'Range': 'bytes=0-0'}), timeout=30) as answer:
+            if answer.headers.get_content_type() == 'text/html':
+                fail(f'{url} is a web page, not an image. Copy the link of the download itself.')
+            self.name = answer.headers.get_filename() or ''
+            ranges = answer.status == 206
+            size = answer.headers['Content-Range'].split('/')[1] if ranges else answer.headers['Content-Length'] or '0'
+            return answer.geturl(), int(size) if size.isdigit() else 0, answer.headers['ETag'], ranges
+
+    def resolve(self):
+        """find the file. Addresses of mirrors change or expire, so ask the original address again. It may have a newer image by now, but the old one can still be where it was"""
+        problem = None
+        for url in dict.fromkeys((self.url, self.final or self.url)):
+            try:
+                final, size, tag, ranges = self.ask(url)
+            except (OSError, http.client.HTTPException) as error:
+                problem = problem or error
+                continue
+            if self.size is None or size == self.size and (final != self.final or tag == self.tag):
+                self.final, self.size, self.tag, self.ranges = final, size, tag, ranges
+                return
+            problem = problem or 'it has another file there now'
+        raise OSError(f'Cannot get this image from {urllib.parse.urlsplit(self.url).netloc}: {problem}')
+
+    def get(self, start, length):
+        """download a part of the file"""
+        begin = time.time()
+        while True:
+            final = self.final
+            try:
+                address = urllib.parse.urlsplit(final)
+                if getattr(self.local, 'host', None) != (address.scheme, address.netloc): #every thread keeps its connection open
+                    self.local.link = (http.client.HTTPSConnection if address.scheme == 'https' else http.client.HTTPConnection)(address.netloc, timeout=30)
+                    self.local.host = address.scheme, address.netloc
+                self.local.link.request('GET', urllib.parse.urlunsplit(('', '', address.path or '/', address.query, '')), headers={**HEADERS, 'Range': f'bytes={start}-{start+length-1}'})
+                answer = self.local.link.getresponse()
+                if answer.status != 206 or answer.headers['Content-Range'].split('/')[1] != str(self.size):
+                    raise OSError(f'the server answered {answer.status} {answer.reason}')
+                data = answer.read()
+                if len(data) != min(length, self.size - start):
+                    raise OSError('the connection was closed')
+                with self.lock:
+                    self.downloaded += len(data)
+                return data
+            except (OSError, http.client.HTTPException) as error:
+                self.local.host = None
+                if time.time() - begin > GIVE_UP:
+                    raise OSError(f'Download failed: {error}')
+                print('trying again:', error, file=sys.stderr, flush=True)
+                time.sleep(2)
+                with self.lock:
+                    if self.final == final:
+                        try:
+                            self.resolve()
+                        except OSError as problem:
+                            print(problem, file=sys.stderr, flush=True)
+
+    def stream(self):
+        """download everything, from the beginning to the end"""
+        if self.ranges:
+            file = Reader(self)
+            while data := file.read(CHUNK):
+                yield data
+        else:
+            with urllib.request.urlopen(urllib.request.Request(self.final, headers=HEADERS), timeout=60) as answer:
+                while data := answer.read(CHUNK):
+                    self.downloaded += len(data)
+                    yield data
+            if self.size and self.downloaded != self.size:
+                raise OSError('The connection was closed before the end of the file')
+
+class Reader(io.RawIOBase):
+    """use the file on the server like a local one. While one part is used, the next ones are downloaded"""
+    PART = 4 * CHUNK
+    def __init__(self, source):
+        self.source, self.at, self.parts, self.pool = source, 0, {}, ThreadPoolExecutor(3)
+    def readable(self):
+        return True
+    def seekable(self):
+        return True
+    def tell(self):
+        return self.at
+    def seek(self, offset, whence=0):
+        self.at = offset + (0, self.at, self.source.size)[whence]
+        return self.at
+    def readinto(self, buffer):
+        if self.at >= self.source.size:
+            return 0
+        number, offset = divmod(self.at, self.PART)
+        wanted = [part for part in range(number, number + 3) if part * self.PART < self.source.size]
+        self.parts = {part: self.parts.get(part) or self.pool.submit(self.source.get, part * self.PART, self.PART) for part in wanted}
+        data = memoryview(self.parts[number].result())[offset:offset+len(buffer)]
+        buffer[:len(data)] = data
+        self.at += len(data)
+        return len(data)
+
+def image_in_zip(archive):
+    """the biggest image in there. It can have other files, like a readme"""
+    images = [member for member in archive.infolist() if re.search(r'\.(img|iso|raw|qcow2)$', member.filename, re.I) and not member.filename.startswith('__MACOSX/')]
+    if not images:
+        fail('There is no image in this .zip')
+    member = max(images, key=lambda member: member.file_size)
+    if member.flag_bits & 1:
+        fail('This .zip needs a password. Download and unpack it yourself.')
+    return member
+
+def varint(data, at):
+    value = shift = 0
+    while True:
+        byte = data[at]
+        value |= (byte & 127) << shift
+        at, shift = at + 1, shift + 7
+        if byte < 128:
+            return value, at
+
+def to_varint(value):
+    result = b''
+    while value > 127:
+        result += bytes([value & 127 | 128])
+        value >>= 7
+    return result + bytes([value])
+
+class Blocks:
+    """the parts of an image that can be downloaded on their own. list has their place and length in the image, and their place and length on the server"""
+    def __init__(self, source):
+        self.list, self.size, self.head = [], source.size, source.get(0, 16)
+        self.xz = self.head[:6] == b'\xfd7zXZ\0'
+        self.usable, self.archive, start = source.ranges, None, 0
+        if self.head[:4] == b'PK\3\4':
+            self.archive = zipfile.ZipFile(io.BufferedReader(Reader(source)))
+            self.member = image_in_zip(self.archive)
+            self.size = self.member.file_size
+            self.usable = self.member.compress_type == zipfile.ZIP_STORED
+            #the image comes after a header that has a name and extra information
+            start = self.member.header_offset + 30 + sum(struct.unpack('<HH', source.get(self.member.header_offset + 26, 4)))
+        if self.xz:
+            #an .xz has a list of its blocks at the end
+            footer = source.get(source.size - 12, 12)
+            length = (struct.unpack('<I', footer[4:8])[0] + 1) * 4
+            self.size = 0
+            if footer[10:] != b'YZ' or length > source.size - 24:
+                self.usable = False
+                return
+            index = source.get(source.size - 12 - length, length)
+            count, at = varint(index, 1)
+            place = 12
+            for _ in range(count):
+                packed, at = varint(index, at)
+                size, at = varint(index, at)
+                self.list.append((self.size, size, place, packed))
+                self.size += size
+                place += packed + 3 & ~3
+            #several .xz files in one: this was only the list of the last one
+            self.usable = place == source.size - 12 - length and count > 1
+        elif re.match(rb'\x1f\x8b|BZh|\x28\xb5\x2f\xfd', self.head):
+            self.usable = False
+        else:
+            self.list = [(at, min(CHUNK, self.size - at), start + at, min(CHUNK, self.size - at)) for at in range(0, self.size, CHUNK)]
+        self.starts = [block[0] for block in self.list]
+        self.biggest = max((block[1] for block in self.list), default=0)
+
+    def unpack(self, data, packed, size):
+        if not self.xz:
+            return data
+        #python only reads complete .xz files, so make one with only this block
+        index = b'\0' + to_varint(1) + to_varint(packed) + to_varint(size)
+        index += bytes(-len(index) % 4)
+        index += struct.pack('<I', zlib.crc32(index))
+        tail = struct.pack('<I', len(index) // 4 - 1) + self.head[6:8]
+        return lzma.decompress(self.head[:12] + data + index + struct.pack('<I', zlib.crc32(tail)) + tail + b'YZ')
+
+class Image:
+    """an image file that gets its missing blocks from the server"""
+    def __init__(self, path):
+        self.path = path
+        with open(path + '.netboot') as file:
+            self.source = Source(**json.load(file))
+        self.source.resolve()
+        self.blocks = Blocks(self.source)
+        self.file = os.open(path, os.O_RDWR)
+        self.map = os.open(path + '.map', os.O_RDWR)
+        if not self.blocks.usable or os.fstat(self.file).st_size != self.blocks.size or os.fstat(self.map).st_size != len(self.blocks.list):
+            raise OSError(f'{path} does not match the file on the server')
+        self.done = bytearray(os.pread(self.map, len(self.blocks.list), 0))
+        self.lock, self.running = threading.Lock(), {}
+        self.pool = ThreadPoolExecutor(max(1, min(8, MEMORY // (2 * self.blocks.biggest))))
+
+    def fetch(self, number):
+        place, size, start, packed = self.blocks.list[number]
+        try:
+            data = self.blocks.unpack(self.source.get(start, packed + 3 & ~3 if self.blocks.xz else packed), packed, size)
+            if len(data) != size:
+                raise OSError('damaged block')
+            os.pwrite(self.file, data, place)
+            with self.lock:
+                self.done[number] = 1
+            os.pwrite(self.map, b'\1', number)
+        finally:
+            with self.lock:
+                del self.running[number]
+
+    def need(self, number):
+        with self.lock:
+            if self.done[number]:
+                return None
+            if number not in self.running:
+                self.running[number] = self.pool.submit(self.fetch, number)
+            return self.running[number]
+
+    def read(self, at, length):
+        first, last = (bisect.bisect_right(self.blocks.starts, place) - 1 for place in (at, at + length - 1))
+        jobs = [job for job in map(self.need, range(first, last + 1)) if job]
+        if jobs and first and self.done[first - 1] and self.blocks.biggest <= CHUNK: #it is being read in order, so get more in advance
+            for number in range(last + 1, min(last + 5, len(self.done))):
+                self.need(number)
+        for job in jobs:
+            job.result()
+        return os.pread(self.file, length, at).ljust(length, b'\0') #a drive has whole sectors, so the last one can be longer than the image
+
+    def finish(self):
+        """download what is missing"""
+        numbers = [number for number in range(len(self.done)) if not self.done[number]]
+        total = sum(self.blocks.list[number][3] for number in numbers)
+        try:
+            for job in [self.need(number) for number in numbers]:
+                while job and not job.done():
+                    progress(self.source.downloaded, total)
+                    time.sleep(0.1)
+                if job:
+                    job.result()
+        except BaseException:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        self.check_complete()
+
+    def check_complete(self):
+        """without a map it is a normal image. Another guest may have downloaded blocks too, so look at the file"""
+        if b'\0' not in os.pread(self.map, len(self.done), 0):
+            os.fsync(self.file)
+            if os.path.exists(self.path + '.map'):
+                os.unlink(self.path + '.map')
+
+def unpacked(stream):
+    """unpack a stream of any type"""
+    data = b''
+    for part in stream:
+        data += part
+        if len(data) >= 1024:
+            break
+    if data[:4] == b'\x28\xb5\x2f\xfd':
+        if not shutil.which('zstd'):
+            fail('To unpack this image, install zstd first: sudo apt install zstd')
+        process = subprocess.Popen(['zstd', '-dc'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        problem = []
+        def feed():
+            try:
+                process.stdin.write(data)
+                for part in stream:
+                    process.stdin.write(part)
+            except OSError as error:
+                problem.append(error)
+            finally:
+                process.stdin.close()
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+        while part := process.stdout.read(CHUNK):
+            yield part
+        thread.join()
+        if process.wait() or problem:
+            raise OSError(f'Failed to unpack the image: {problem or "it is damaged"}')
+        return
+    if data[:2] == b'\x1f\x8b':
+        new = lambda: zlib.decompressobj(31)
+    elif data[:3] == b'BZh':
+        new = bz2.BZ2Decompressor
+    elif data[:6] == b'\xfd7zXZ\0':
+        new = lzma.LZMADecompressor
+    else:
+        yield data
+        yield from stream
+        return
+    stream = (part[at:at+SLICE] for part in itertools.chain([data], stream) for at in range(0, len(part), SLICE))
+    data = b''
+    unpacker = new()
+    while True:
+        if unpacker.eof:
+            #there can be several in one file, with zeros between them
+            data = unpacker.unused_data.lstrip(b'\0') if data is None else data
+            if data:
+                unpacker = new()
+        if data:
+            yield unpacker.decompress(data)
+            if unpacker.eof:
+                data = None
+                continue
+        data = next(stream, None)
+        if data is None:
+            break
+        if unpacker.eof:
+            data = data.lstrip(b'\0')
+    if not unpacker.eof:
+        raise OSError('The image is damaged: its end is missing')
+
+def look(url):
+    """find out what is at this address. Without blocks, or if they are not usable, everything has to be downloaded first. That is also faster if they are bigger than BIG_BLOCK"""
+    source = Source(url)
+    source.resolve()
+    return source, Blocks(source) if source.ranges else None
+
+def probe(url):
+    source, blocks = look(url)
+    size = f'{source.size/1e9:.1f} GB' if source.size >= 1e9 else f'{source.size/1e6:.0f} MB'
+    if blocks and blocks.usable and blocks.biggest <= BIG_BLOCK:
+        print(f'This image is on the web ({size}). It boots right away, and only the parts that the system reads are downloaded while it runs.')
+        return
+    if blocks and blocks.usable:
+        reason = 'it is compressed in big blocks'
+    elif blocks:
+        reason = 'its type of compression does not allow reading single parts'
+    else:
+        reason = 'its server cannot send single parts'
+    print(f'This image is on the web. Everything ({size}) is downloaded before the first boot, because {reason}.' if source.size else
+          f'This image is on the web. Everything is downloaded before the first boot, because {reason}.')
+
+def prepare(url, folder):
+    os.makedirs(folder, exist_ok=True)
+    lock = os.open(folder, os.O_RDONLY)                 #two guests can start at the same time
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    for name in os.listdir(folder):
+        if name.endswith('.netboot'):
+            #a complete image does not need the internet anymore. If the download of one with big blocks was interrupted, continue
+            path = os.path.join(folder, name[:-8])
+            if os.path.exists(path + '.map') and (image := Image(path)).blocks.biggest > BIG_BLOCK:
+                image.finish()
+                print(file=sys.stderr)
+            print(name[:-8])
+            return
+    source, blocks = look(url)
+    if url.startswith('https:') and not source.final.startswith('https:'):
+        print('\033[93mThis server sends you to another one without encryption, so nobody can tell if the image was changed on the way.\033[0m', file=sys.stderr)
+    names = [os.path.basename(urllib.parse.unquote(urllib.parse.urlsplit(address).path)) for address in (url, source.final)] + [source.name]
+    name = next((name for name in names if IMAGE_NAME.search(name)), names[0] or 'image')
+    name = re.sub(r'\.(xz|gz|bz2|zst|zip)$', '', re.sub(r'[^A-Za-z0-9.+_-]', '_', name), flags=re.I).lstrip('.') or 'image'
+    if not re.search(r'\.(img|iso|raw|qcow2)$', name, re.I):
+        name += '.img'
+    if blocks and blocks.archive:
+        name = re.sub(r'[^A-Za-z0-9.+_-]', '_', os.path.basename(blocks.member.filename)).lstrip('.')
+    path = os.path.join(folder, name)
+    space = shutil.disk_usage(folder).free
+    if blocks and blocks.usable:
+        everything = blocks.biggest > BIG_BLOCK
+        if everything and blocks.size > space:
+            fail(f'This image needs {blocks.size/1e9:.1f} GB, but only {space/1e9:.1f} GB are free in {folder}')
+        for file, size in (path, blocks.size), (path + '.map', len(blocks.list)):
+            with open(file, 'wb') as new:
+                new.truncate(size)
+    else:
+        everything = False
+        print(f'This image has to be downloaded completely before it can boot. ({source.size/1e6:.0f} MB)', file=sys.stderr)
+        with open(path + '.part', 'wb') as new, open(path + '.zip', 'w+b') as whole:
+            os.unlink(whole.name)                       #only needed for a .zip from a server that cannot send parts: its list of files is at the end
+            stream = source.stream()
+            if blocks and blocks.archive:
+                image = blocks.archive.open(blocks.member)
+                parts = iter(lambda: image.read(CHUNK), b'')
+            else:
+                first = next(stream, b'')
+                stream = itertools.chain([first], stream)
+                if first[:4] == b'PK\3\4':
+                    for part in stream:
+                        whole.write(part)
+                        progress(source.downloaded, source.size)
+                    archive = zipfile.ZipFile(whole)
+                    image = archive.open(image_in_zip(archive))
+                    parts = iter(lambda: image.read(CHUNK), b'')
+                else:
+                    parts = unpacked(stream)
+            at = 0
+            for data in parts:
+                for start in range(0, len(data), CHUNK):
+                    part = data[start:start+CHUNK]
+                    if part.count(0) != len(part):      #leave holes where it is empty
+                        os.pwrite(new.fileno(), part, at)
+                    at += len(part)
+                progress(source.downloaded, source.size)
+            if not at:
+                fail('This file is empty.')
+            new.truncate(at)
+            os.fsync(new.fileno())
+        os.rename(path + '.part', path)
+        print(file=sys.stderr)
+    #this one comes last: without it, the next start begins again
+    with open(path + '.netboot.new', 'w') as file:
+        json.dump({'url': url, 'final': source.final, 'size': source.size, 'tag': source.tag}, file)
+    os.rename(path + '.netboot.new', path + '.netboot')
+    if everything:
+        print(f'This image is compressed in big blocks, so it is faster to download it completely before it boots. ({source.size/1e6:.0f} MB)', file=sys.stderr)
+        finish(path)
+    print(name)
+
+def finish(path):
+    if os.path.exists(path + '.map'):
+        try:
+            Image(path).finish()
+        except FileNotFoundError:                       #a running guest got the last part a moment ago
+            pass
+        print(file=sys.stderr)
+
+def answer(link, image):
+    """talk to one program that uses the drive. https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md"""
+    def take(count):
+        data = b''
+        while len(data) < count:
+            part = link.recv(count - len(data))
+            if not part:
+                raise ConnectionError
+            data += part
+        return data
+    size = image.blocks.size + 511 & ~511               #whole sectors: qemu hangs at the end of anything else
+    flags = 1 | 2 | 1 << 8                              #read-only, allows several connections
+    link.sendall(b'NBDMAGICIHAVEOPT' + struct.pack('>H', 3))
+    take(4)
+    while True:
+        _, option, length = struct.unpack('>QII', take(16))
+        take(length)
+        say = lambda kind, body=b'': link.sendall(struct.pack('>QIII', 0x3e889045565a9, option, kind, len(body)) + body)
+        if option in (6, 7):                            #info, go
+            say(3, struct.pack('>HQH', 0, size, flags))
+            say(1)
+            if option == 7:
+                break
+        elif option == 1:                               #the old way to say go
+            link.sendall(struct.pack('>QH', size, flags))
+            break
+        elif option == 2:                               #abort
+            say(1)
+            return
+        else:
+            say(0x80000001)                             #unsupported
+    send_lock, workers = threading.Lock(), ThreadPoolExecutor(8)
+    def reply(handle, at, length):
+        try:
+            body, error = image.read(at, length), 0
+        except Exception as problem:
+            print('error:', problem, file=sys.stderr, flush=True)
+            body, error = b'', 5
+        try:
+            with send_lock:
+                link.sendall(struct.pack('>IIQ', 0x67446698, error, handle) + body)
+        except OSError:
+            pass
+    while True:
+        _, _, kind, handle, at, length = struct.unpack('>IHHQQI', take(28))
+        if kind == 0:                                   #read
+            workers.submit(reply, handle, at, length)
+        elif kind == 2:                                 #disconnect
+            return
+        else:
+            if kind == 1:                               #write
+                take(length)
+            with send_lock:
+                link.sendall(struct.pack('>IIQ', 0x67446698, 1, handle))
+
+def serve(path, address):
+    source_check = Image(path)                          #errors belong on the terminal, so look for them before going to the background
+    source_check.read(0, 4096)                          #vdesktop looks at the beginning to find out the format
+    source_check.pool.shutdown()
+    if os.path.exists(address):
+        os.unlink(address)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(address)
+    os.chmod(address, 0o600)
+    server.listen()
+    if child := os.fork():
+        print(child)
+        return
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    os.dup2(null, 0)
+    os.dup2(null, 1)
+    os.dup2(os.open(path + '.log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), 2)
+    image = Image(path)                                 #threads and connections do not survive the fork
+    def client(link):
+        try:
+            answer(link, image)
+        except OSError:
+            pass
+        #the last block may be here now
+        image.check_complete()
+    while True:
+        threading.Thread(target=client, args=(server.accept()[0],), daemon=True).start()
+
+try:
+    {'prepare': prepare, 'probe': probe, 'serve': serve, 'finish': finish}[sys.argv[1]](*sys.argv[2:])
+except (OSError, http.client.HTTPException, ValueError, lzma.LZMAError, zlib.error, zipfile.BadZipFile) as error:
+    fail(str(error))
+except KeyboardInterrupt:
+    print(file=sys.stderr)
+    os._exit(130)

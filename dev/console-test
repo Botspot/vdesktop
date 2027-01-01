@@ -1,0 +1,30 @@
+#!/usr/bin/python3 -I
+#run a command in a pretend terminal, press keys, and show what is on its screen at the end
+#usage: console-test 'command' [seconds:text]...   text can contain \r (enter) and \t (tab). Example: console-test './vdesktop lite.img cli' '15:\r' '3:tester\r'
+import fcntl, os, pty, re, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ['TERM'] = 'xterm'
+    os.execvp('bash', ['bash', '-c', sys.argv[1]])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 110, 0, 0))
+
+def collect(seconds):
+    data, end = b'', time.time() + seconds
+    while time.time() < end:
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                data += os.read(fd, 65536)
+            except OSError:
+                return data, False
+    text = re.sub(r'\x1b(\[[0-9;?]*[A-Za-z]|\][^\x07]*\x07|[()].|[=>78M])', '|', data.decode(errors='replace'))
+    text = re.sub(r'[│┌┐└┘─_]+', ' ', text)
+    return re.sub(r'[|\s]*\|[|\s]*', ' | ', re.sub(r'(lq+k|[qx~]{4,})', '', text)), True
+
+for step in sys.argv[2:]:
+    seconds, _, text = step.partition(':')
+    screen, alive = collect(float(seconds))
+    print(f'--- after {seconds} s:\n{str(screen)[-900:]}\n--- pressing {text!r}', flush=True)
+    if not alive:
+        break
+    os.write(fd, text.encode().decode('unicode_escape').encode())
+print(f'--- at the end:\n{str(collect(5)[0])[-1500:]}')

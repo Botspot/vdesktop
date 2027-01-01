@@ -1,0 +1,73 @@
+#!/bin/bash
+#runs inside the guest, started by lightdm instead of Xorg: the real X server is a Xephyr window on the host
+#lightdm starts a second one when the screen is locked, for the login screen. The host shows that one on top of the first (see window_watch in vdesktop)
+#startx runs it as a normal user. The real X server gets the rights of root in another way
+[ "$(id -u)" == 0 ] || exec sudo -n "$0" "$@"
+. /run/vdesktop/config
+display=0 #what a real one takes if the login manager does not ask for a number
+displayfd=''
+previous=''
+for argument in "$@" ;do
+  [[ "$argument" =~ ^:([0-9]+)$ ]] && display="${BASH_REMATCH[1]}"
+  [ "$previous" == -displayfd ] && displayfd="$argument"
+  previous="$argument"
+done
+
+has_window() { #is there already a desktop or login screen that uses the window?
+  kill -0 "$(cat /run/vdesktop-xserver 2>/dev/null)" 2>/dev/null
+}
+
+stop() { #lightdm does this after every logout or unlock. Let the host end all programs that are still open
+  [ -z "$monitor" ] || kill $monitor
+  [ -z "$name" ] && exit 0
+  [ $name == lockscreen ] && touch /run/vdesktop-unlocked
+  rm -f /run/vdesktop/$name-wanted
+  touch /run/vdesktop/$name-stopped
+  umount "/tmp/.X11-unix/X$display" && rm -f "/tmp/.X11-unix/X$display"
+  exit 0
+}
+trap stop TERM INT HUP
+
+#right after every unlock, lightdm prepares the next login screen, because it cannot find out which virtual terminal is visible. Hide it until the screen is locked again, or until the user logs out
+if has_window && [ $(($(date +%s)-$(stat -c %Y /run/vdesktop-unlocked 2>/dev/null || echo 0))) -lt 3 ];then
+  busctl --system --match="type='signal',interface='org.freedesktop.login1.Session',member='Lock'" monitor >/run/vdesktop-lock 2>/dev/null &
+  monitor=$!
+  while has_window && ! grep -q 'Member=Lock' /run/vdesktop-lock ;do
+    sleep 0.3 &
+    wait $!
+  done
+  kill $monitor
+  monitor=''
+fi
+
+if has_window ;then
+  name=lockscreen
+else
+  name=xserver
+  echo $$ > /run/vdesktop-xserver
+fi
+
+#ask the host for the screen, then wait for its socket
+if [ ! -S "/tmp/.X11-unix/X$display" ];then
+  #mutter of raspberry pi os bullseye draws the whole screen with opengl, see window_watch in vdesktop
+  [ ! -x /usr/bin/mutter ] || touch /run/vdesktop/xserver-noshm
+  echo "$display" > /run/vdesktop/$name-new
+  mv /run/vdesktop/$name-new /run/vdesktop/$name-wanted
+fi
+while [ ! -S "/tmp/.X11-unix/X$display" ];do
+  sleep 0.2
+done
+
+#how X servers tell others that they are ready: with this signal, but only if the program that started them ignores it in here. The others would end when they get it
+#(lightdm always wants it. The others run this file under another name, see start-plain)
+ignored="$(sed -n 's/^SigIgn:.*\(...\)$/\1/p' /proc/$$/status)"
+if [[ "$0" == /run/vdesktop/* ]] || [ $((0x$ignored & 0x200)) != 0 ];then
+  parent=$PPID
+  [ "$(cat /proc/$parent/comm)" == sudo ] && parent="$(ps -o ppid= -p $parent)"
+  kill -USR1 $parent
+fi
+[ -z "$displayfd" ] || echo "$display" >&"$displayfd"
+while [ -S "/tmp/.X11-unix/X$display" ];do
+  sleep 1 &
+  wait $!
+done

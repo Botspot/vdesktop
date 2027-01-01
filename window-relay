@@ -1,0 +1,853 @@
+#!/usr/bin/python3
+"""Give a guest one window on the host that stays open, like a monitor, no matter how many desktops and login screens connect to it one after the other.
+usage: window-relay SOCKET HOST_SOCKET NAME CLOSED_FILE WIDTHxHEIGHT        (run by vdesktop, as the user of the desktop)
+Listens on SOCKET. The title of the window is NAME and how the guest draws into it. When the user closes it, "closed" is written to CLOSED_FILE.
+
+There is one connection to the host, which owns the window, and one for every program of the guest. Wayland programs give a number to each of their objects, so all numbers have
+to be translated. window-relay.protocols says where they are in a message. Handle is an object as a guest knows it, HostObject is the same object on the host.
+Pictures do not pass through here: programs only send a file descriptor of their memory."""
+import collections, os, selectors, socket, struct, sys, time, traceback
+
+path, host_path, NAME, closed_file, size = sys.argv[1:]
+MAXIMIZED = size == 'maximized'
+SIZE = (1280, 720) if MAXIMIZED else tuple(int(number) for number in size.split('x'))  # if the host does not have a better one
+APP_ID = 'vdesktop'                                     # the host uses this to find the icon, vdesktop.png
+SERVER_IDS = 0xff000000                                 # objects made by the server have numbers from here on
+FAKE_SERIAL = 0xfffffff0                                # for a configure event that does not come from the host
+HIDDEN = 'wl_display', 'wl_registry', 'wl_fixes', 'wl_shell', 'wp_presentation'
+# guests get a wp_presentation of the relay instead of the one of the host. kwin draws nothing until it hears that its last frame was shown, and the host only says that if it
+# had to repaint something, so kwin would freeze for seconds. The relay asks for a frame callback instead, which always gets an answer. Without wp_presentation, kwin 6.8 does not start
+NEWER = {'wl_compositor': 5, 'xdg_wm_base': 3}
+# kwin 6.8 does not start on a host with older versions than these, like sway 1.7 in debian bookworm. The relay offers them anyway, and pass_on does without what is missing
+PRESENTATION = 0xfeed                                   # number in the registry
+SINGLE_PIXEL = 0xfeee                                   # the same for pictures of one color, which kwin needs too. Only if the host has none
+
+class Message:
+    def __init__(self, opcode, words):
+        kind, self.name, since, *arguments = words
+        self.opcode, self.since, self.destroys = opcode, int(since), kind.endswith('!')
+        self.new = next((argument[2:] for argument in arguments if argument.startswith('n:')), None)
+        self.size = (arguments.index('width'), arguments.index('height')) if 'width' in arguments else None
+        self.kinds = ['u' if argument in ('width', 'height') else argument[0] for argument in arguments]
+
+class Interface:
+    def __init__(self, name, version):
+        self.name, self.version, self.requests, self.events = name, int(version), [], []
+
+    def request(self, name):
+        return next(message for message in self.requests if message.name == name)
+
+    def event(self, name):
+        return next(message for message in self.events if message.name == name)
+
+INTERFACES = {}
+with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'window-relay.protocols')) as file:
+    for line in file:
+        words = line.split()
+        if line.startswith(' '):
+            messages = interface.requests if words[0].startswith('r') else interface.events
+            messages.append(Message(len(messages), words))
+        elif not line.startswith('#'):
+            interface = INTERFACES[words[0]] = Interface(*words)
+
+class Handle:
+    """an object of a guest. host is None if the host has no such object, then requests to it do nothing"""
+    def __init__(self, guest, number, interface, version):
+        self.guest, self.id, self.interface, self.version = guest, number, interface, version
+        self.host = self.waiting = None
+        self.feedback = []                              # of a surface: who wants to know when the next frame is shown
+
+class HostObject:
+    count = 0
+
+    def __init__(self, number, interface, version, handle=None):
+        self.id, self.interface, self.version, self.handle = number, interface, version, handle
+        self.of_window = self.destroyed = self.muted = False
+        self.size = self.focus = self.modifiers = self.offset = None
+        self.feedback = []
+        HostObject.count += 1
+        self.order = HostObject.count
+
+class Waiting:
+    """a new surface, with everything that the guest did to it. Only when it becomes a window it is clear that it belongs on the window that is already there"""
+    def __init__(self, compositor, message, surface):
+        self.surface, self.messages, self.used = surface, [(compositor, message, [surface])], set()
+
+class Window:
+    """the window of the guest on the host"""
+    def __init__(self):
+        self.surface = self.xdg_surface = self.toplevel = self.decoration = None
+        self.guest = None                               # who draws into it now
+        self.shown = False                              # does it have a picture?
+        self.first, self.first_time = None, 0           # size of the first picture, and when it came
+        self.fresh = False                              # did the guest not draw anything yet?
+        self.ready = False                              # did the guest ask for the size?
+        self.hiding = False                             # is the next commit the one that hides the window?
+        self.attached = self.destination = self.geometry = None
+        self.own_geometry = False
+        self.scale = 1
+        self.size = SIZE
+        self.last = {}                                  # events about the state of the window, for the next guest
+        self.outputs = set()
+
+    def parts(self):
+        return [part for part in (self.surface, self.xdg_surface, self.toplevel, self.decoration) if part]
+
+class Connection:
+    """a socket with messages in both directions"""
+    def __init__(self, sock):
+        self.sock, self.buffer, self.fds, self.out = sock, b'', collections.deque(), collections.deque()
+        self.stuck = False                              # wait until the other side takes more?
+        sock.setblocking(False)
+
+    def receive(self):
+        """return the complete messages as (number of the object, opcode, contents)"""
+        try:
+            data, fds, _, _ = socket.recv_fds(self.sock, 65536, 253, socket.MSG_CMSG_CLOEXEC)
+        except BlockingIOError:
+            return []
+        self.fds.extend(fds)
+        if not data:
+            raise ConnectionError('disconnected')
+        buffer, position, messages = self.buffer + data, 0, []
+        while len(buffer) - position >= 8:
+            number, opcode, size = struct.unpack_from('=IHH', buffer, position)
+            if size < 8:
+                raise ValueError(f'broken message to object {number}')
+            if len(buffer) - position < size:
+                break
+            messages.append((number, opcode, buffer[position + 8:position + size]))
+            position += size
+        self.buffer = buffer[position:]
+        return messages
+
+    def send(self, number, message, arguments):
+        """objects in the arguments are already numbers here"""
+        data, fds = b'', []
+        for kind, value in zip(message.kinds, arguments):
+            if kind == 'h':
+                fds.append(value)
+            elif kind in 'sa':
+                data += struct.pack('=I', 0) if value is None else struct.pack('=I', len(value)) + value + bytes(-len(value) % 4)
+            else:
+                data += struct.pack('=I', (value or 0) & 0xffffffff)
+        data = struct.pack('=IHH', number, message.opcode, 8 + len(data)) + data
+        # libwayland takes at most 28 file descriptors at once
+        if self.out and len(self.out[-1][1]) + len(fds) <= 20 and len(self.out[-1][0]) < 4096:
+            self.out[-1][0] += data
+            self.out[-1][1].extend(fds)
+        else:
+            self.out.append([bytearray(data), fds])
+
+    def flush(self):
+        """send as much as the other side takes now. Returns whether something is left"""
+        while self.out:
+            data, fds = self.out[0]
+            try:
+                sent = socket.send_fds(self.sock, [data], fds) if fds else self.sock.send(data)
+            except BlockingIOError:
+                if sum(len(part[0]) for part in self.out) > 1 << 24:
+                    raise ConnectionError('does not read its messages')
+                return True
+            while fds:
+                os.close(fds.pop())
+            del data[:sent]
+            if not data:
+                self.out.popleft()
+        return False
+
+    def close(self):
+        for fd in [*self.fds, *(fd for part in self.out for fd in part[1])]:
+            os.close(fd)
+        self.fds.clear()
+        self.out.clear()
+        self.sock.close()
+
+def read(message, data, fds, get_object, new_object):
+    """take the contents of a message apart"""
+    position, arguments = 0, []
+    for kind in message.kinds:
+        if kind == 'h':
+            if not fds:
+                raise ValueError(f'{message.name} has no file descriptor')
+            arguments.append(fds.popleft())
+            continue
+        value, = struct.unpack_from('=I', data, position)
+        position += 4
+        if kind in 'sa':
+            size, value = value, data[position:position + value] if value or kind == 'a' else None
+            position += size + -size % 4
+        elif kind == 'o':
+            value = get_object(value)
+        elif kind == 'n':
+            value = new_object(value, arguments)
+        arguments.append(value)
+    return arguments
+
+def close_fds(message, arguments):
+    for kind, value in zip(message.kinds, arguments):
+        if kind == 'h':
+            os.close(value)
+
+class Guest(Connection):
+    def __init__(self, sock):
+        super().__init__(sock)
+        self.objects = {1: Handle(self, 1, INTERFACES['wl_display'], 1)}
+        self.registries, self.waiting = [], []
+        self.free, self.next = [], SERVER_IDS
+
+    def server_id(self):
+        if self.free:
+            return self.free.pop()
+        self.next += 1
+        return self.next - 1
+
+    def event(self, handle, name, *arguments):
+        self.send(handle.id, handle.interface.event(name), arguments)
+
+    def forget(self, handle):
+        """this object is gone, its number can be used again"""
+        if self.objects.get(handle.id) is not handle:
+            return
+        del self.objects[handle.id]
+        if handle.id >= SERVER_IDS:
+            self.free.append(handle.id)
+        else:
+            self.send(1, INTERFACES['wl_display'].event('delete_id'), [handle.id])
+
+class Relay:
+    def __init__(self):
+        self.guests, self.closing = [], False
+        self.keyboard_focus = None                      # the last 'enter' of a keyboard, while the window has the keyboard
+        self.host = self.window = None
+        self.refresh = 0                                # nanoseconds from one frame to the next
+
+    # ---------- the host ----------
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(host_path)
+        self.host = Connection(sock)
+        self.window = None
+        self.objects, self.free, self.next = {}, [], 1
+        self.globals, self.bound = {}, {}
+        self.display = self.new_host_object(INTERFACES['wl_display'], 1)
+        self.registry = self.new_host_object(INTERFACES['wl_registry'], 1)
+        self.request(self.display, 'get_registry', self.registry)
+        watch(self.host, self)
+
+    def new_host_object(self, interface, version, handle=None):
+        if self.free:
+            number = self.free.pop()
+        else:
+            number = self.next
+            self.next += 1
+        host_object = self.objects[number] = HostObject(number, interface, version, handle)
+        if handle:
+            handle.host = host_object
+        return host_object
+
+    def request(self, target, name, *arguments):
+        """send something to the host. Objects in the arguments are HostObjects"""
+        message = target.interface.request(name) if isinstance(name, str) else name
+        self.host.send(target.id, message, [value.id if isinstance(value, HostObject) else value for value in arguments])
+        if message.destroys:
+            target.destroyed = True                     # it stays in self.objects, because events that the host sent before may still arrive
+
+    def create(self, target, name, interface, *arguments):
+        new = self.new_host_object(INTERFACES[interface], target.version)
+        self.request(target, name, new, *arguments)
+        return new
+
+    def destroy(self, host_object):
+        """delete an object on the host, if there is a request for that. A few types have none"""
+        if host_object.destroyed:
+            return
+        for message in host_object.interface.requests:
+            if message.destroys and not message.kinds and message.since <= host_object.version:
+                self.request(host_object, message)
+                return
+
+    def bind(self, interface):
+        """an object of the relay itself"""
+        if interface not in self.bound:
+            number, version = next((number, version) for number, (name, version) in self.globals.items() if name == interface)
+            new = self.bound[interface] = self.new_host_object(INTERFACES[interface], version)
+            self.request(self.registry, 'bind', number, interface.encode() + b'\0', version, new)
+        return self.bound[interface]
+
+    # ---------- the window ----------
+
+    def take_window(self, surface, xdg_surface, toplevel):
+        """let a guest draw into the window from now on"""
+        window = self.window
+        if window and window.guest:
+            self.leave_window()
+            window = self.window
+        if not window:
+            window = self.window = Window()
+            # labwc and sway forget a program that has let go of all its mice, but not that the mouse is in its window. Then the next desktop hears nothing until the mouse leaves and returns
+            self.bind('wl_seat')
+            window.surface = self.create(self.bind('wl_compositor'), 'create_surface', 'wl_surface')
+            window.xdg_surface = self.create(self.bind('xdg_wm_base'), 'get_xdg_surface', 'xdg_surface', window.surface)
+            window.toplevel = self.create(window.xdg_surface, 'get_toplevel', 'xdg_toplevel')
+        for part, handle in (window.surface, surface), (window.xdg_surface, xdg_surface), (window.toplevel, toplevel):
+            part.of_window, part.handle, handle.host = True, handle, part
+        window.guest, window.fresh, window.ready, window.hiding = surface.guest, True, not window.shown, False
+        window.attached, window.own_geometry = None, False
+        self.set_name(window.toplevel)
+        print('a new desktop or login screen uses the window', flush=True)
+
+    def set_name(self, toplevel, mode='Wayland'):
+        self.request(toplevel, 'set_title', f'{NAME} ({mode})'.encode() + b'\0')
+        self.request(toplevel, 'set_app_id', APP_ID.encode() + b'\0')
+
+    def leave_window(self):
+        """the guest does not need the window anymore. Make it black and keep it for the next one"""
+        window, guest = self.window, self.window.guest
+        rest = [host_object for host_object in self.objects.values() if host_object.of_window and host_object not in window.parts()]
+        for host_object in sorted(rest, key=lambda host_object: -host_object.order):
+            self.destroy(host_object)
+            self.detach(host_object)
+            host_object.of_window = False
+        for part in window.parts():
+            self.detach(part)
+        for host_object in self.objects.values():
+            if host_object.focus and host_object.handle and host_object.handle.guest is guest:
+                host_object.muted = True
+        window.guest = None
+        if window.shown and not self.closing:
+            self.make_black()
+            self.request(window.toplevel, 'set_min_size', 0, 0)
+            self.request(window.toplevel, 'set_max_size', 0, 0)
+            self.request(window.surface, 'commit')
+        else:
+            for part in window.decoration, window.toplevel, window.xdg_surface, window.surface:
+                if part:
+                    self.destroy(part)
+            self.window = None
+
+    def detach(self, host_object):
+        if host_object.handle and host_object.handle.host is host_object:
+            host_object.handle.host = None
+        host_object.handle = None
+
+    def make_black(self):
+        window = self.window
+        if window.own_geometry:                         # without the shadow around it
+            window.size = tuple(window.geometry[2:])
+            window.geometry = [0, 0, *window.size]
+            self.request(window.xdg_surface, 'set_window_geometry', *window.geometry)
+        width, height = window.size
+        stride = width * 4
+        fd = os.memfd_create('black')                   # full of zeros, which is black
+        os.ftruncate(fd, stride * height)
+        pool = self.create(self.bind('wl_shm'), 'create_pool', 'wl_shm_pool', fd, stride * height)
+        picture = self.create(pool, 'create_buffer', 'wl_buffer', 0, width, height, stride, 1)
+        self.request(pool, 'destroy')
+        surface, window.scale, window.destination = window.surface, 1, None
+        self.request(surface, 'set_opaque_region', None)
+        self.request(surface, 'set_input_region', None)
+        self.request(surface, 'set_buffer_scale', 1)
+        self.request(surface, 'set_buffer_transform', 0)
+        self.request(surface, 'attach', picture, 0, 0)
+        self.request(surface, 'damage', 0, 0, width, height)
+
+    def make_pixel(self, handle, *color):
+        red, green, blue, alpha = (value >> 24 for value in color)
+        fd = os.memfd_create('pixel')
+        os.write(fd, bytes([blue, green, red, alpha]))
+        pool = self.create(self.bind('wl_shm'), 'create_pool', 'wl_shm_pool', fd, 4)
+        picture = self.new_host_object(handle.interface, 1, handle)
+        picture.size = [1, 1]
+        self.request(pool, 'create_buffer', picture, 0, 1, 1, 4, 0)
+        self.request(pool, 'destroy')
+
+    def send_state(self):
+        """tell a new guest about the window that is already there. The host only does that for new windows"""
+        window, guest = self.window, self.window.guest
+        for name in 'configure_bounds', 'wm_capabilities':
+            handle = window.toplevel.handle
+            if name in window.last and handle.interface.event(name).since <= handle.version:
+                guest.event(handle, name, *window.last[name])
+        width, height, states = window.last.get('configure', (0, 0, b''))
+        if not width or not height:
+            width, height = window.geometry[2:] if window.geometry else window.size
+        guest.event(window.toplevel.handle, 'configure', width, height, states)
+        guest.event(window.xdg_surface.handle, 'configure', FAKE_SERIAL)
+        window.ready = True
+
+    def send_focus(self):
+        """the mouse and the keyboard were already in the window when the guest got it"""
+        window, guest = self.window, self.window.guest
+        surface = window.surface.handle
+        for name in 'preferred_buffer_scale', 'preferred_buffer_transform':
+            if name in window.last and surface.interface.event(name).since <= surface.version:
+                guest.event(surface, name, *window.last[name])
+        for output in window.outputs:
+            if output.handle and output.handle.guest is guest:
+                guest.event(surface, 'enter', output.handle.id)
+        for device in list(self.objects.values()):
+            if not device.handle or device.handle.guest is not guest:
+                continue
+            if device.interface.name == 'wl_keyboard':
+                self.focus_keyboard(device)
+            elif device.focus:
+                device.muted = False
+                guest.event(device.handle, 'enter', device.focus[0], surface.id, *device.focus[2:])
+                if device.handle.version >= 5:
+                    guest.event(device.handle, 'frame')
+
+    def focus_keyboard(self, keyboard):
+        """tell a keyboard of the guest that it is in the window. The host does not do that for one that is made while the window is in use"""
+        if self.keyboard_focus:
+            keyboard.muted, keyboard.focus = False, self.keyboard_focus
+            keyboard.handle.guest.event(keyboard.handle, 'enter', keyboard.focus[0], self.window.surface.handle.id, b'')
+            if keyboard.modifiers:
+                keyboard.handle.guest.event(keyboard.handle, 'modifiers', *keyboard.modifiers)
+
+    def close_window(self):
+        print('window closed', flush=True)
+        self.closing = True                             # do not let a login screen open another window while the guest shuts down
+        with open(closed_file, 'w') as file:
+            file.write('closed\n')
+        if self.window and not self.window.guest:
+            self.leave_window()
+
+    # ---------- from the guest to the host ----------
+
+    def add_guest(self, sock):
+        if not self.host:
+            self.connect()
+        guest = Guest(sock)
+        guest.objects[1].host = self.display
+        self.guests.append(guest)
+        watch(guest, self)
+
+    def remove_guest(self, guest):
+        if guest not in self.guests:
+            return
+        self.guests.remove(guest)
+        selector.unregister(guest.sock)
+        if self.host:
+            if self.window and self.window.guest is guest:
+                self.leave_window()
+            for waiting in guest.waiting:
+                for _, message, arguments in waiting.messages:
+                    close_fds(message, arguments)
+            # the newest first: windows have to go before the things that they are made of
+            for host_object in sorted(self.objects.values(), key=lambda host_object: -host_object.order):
+                if host_object.handle and host_object.handle.guest is guest:
+                    self.destroy(host_object)
+                    self.detach(host_object)
+        guest.close()
+
+    def send_globals(self, registry, only=None):
+        for number, (name, version) in self.globals.items():
+            if only in (None, number):
+                registry.guest.event(registry, 'global', number, name.encode() + b'\0', max(version, NEWER.get(name, 0)))
+        if only is None:
+            registry.guest.event(registry, 'global', PRESENTATION, b'wp_presentation\0', 1)
+            if not any(name == 'wp_single_pixel_buffer_manager_v1' for name, version in self.globals.values()):
+                registry.guest.event(registry, 'global', SINGLE_PIXEL, b'wp_single_pixel_buffer_manager_v1\0', 1)
+
+    def from_guest(self, guest, number, opcode, data):
+        target = guest.objects.get(number)
+        if not target or opcode >= len(target.interface.requests):
+            raise ValueError(f'unknown message {opcode} to object {number}')
+        message = target.interface.requests[opcode]
+
+        def get_object(number):
+            return guest.objects[number] if number else None
+
+        def new_object(number, arguments):
+            interface, version = message.new, target.version
+            if not interface:                           # wl_registry.bind
+                interface, version = arguments[1][:-1].decode(), arguments[2]
+            handle = guest.objects[number] = Handle(guest, number, INTERFACES[interface], version)
+            return handle
+
+        arguments, name = read(message, data, guest.fds, get_object, new_object), message.name
+        if target.interface.name == 'wl_registry':
+            self.from_guest_bind(*arguments)
+        elif name == 'get_registry':
+            guest.registries.append(arguments[0])
+            self.send_globals(arguments[0])
+        elif target.interface.name == 'wp_presentation':
+            if name == 'feedback':
+                arguments[0].feedback.append(arguments[1])
+            else:
+                guest.forget(target)
+        elif name == 'create_u32_rgba_buffer' and not target.host:
+            self.make_pixel(*arguments)
+        elif not self.wait(guest, target, message, arguments):
+            self.pass_on(target, message, arguments)
+
+    def from_guest_bind(self, number, name, version, handle):
+        name = name[:-1].decode()
+        if number == PRESENTATION:
+            handle.guest.event(handle, 'clock_id', time.CLOCK_MONOTONIC)
+            return
+        if self.globals.get(number, (None, 0))[0] != name:
+            return                                      # just removed, or SINGLE_PIXEL
+        if name == 'xdg_wm_base':
+            handle.host = self.bind(name)               # shared by all guests, because the window belongs to it
+        else:
+            version = min(version, self.globals[number][1])
+            self.request(self.registry, 'bind', number, name.encode() + b'\0', version, self.new_host_object(handle.interface, version, handle))
+
+    def wait(self, guest, target, message, arguments):
+        """return True if this message is about a surface that waits, see Waiting"""
+        objects = [target] + [value for kind, value in zip(message.kinds, arguments) if kind == 'o' and value]
+        new = next((value for kind, value in zip(message.kinds, arguments) if kind == 'n'), None)
+        free = not self.closing and not (self.window and self.window.guest is guest)
+        if message.name == 'create_surface' and free and target.host:
+            new.waiting = Waiting(target, message, new)
+            guest.waiting.append(new.waiting)
+            return True
+        if message.destroys:                            # still needed by one that waits?
+            for waiting in guest.waiting:
+                if target in waiting.used and not target.waiting:
+                    waiting.messages.append((target, message, arguments))
+                    return True
+        found = {value.waiting for value in objects if value.waiting}
+        if not found:
+            return False
+        if message.name == 'get_toplevel' and free:
+            waiting = target.waiting
+            self.take_window(waiting.surface, target, new)
+            waiting.messages = [entry for entry in waiting.messages[1:] if entry[1].name != 'get_xdg_surface']
+            self.stop_waiting(guest, waiting)
+            return True
+        if len(found) == 1 and not message.destroys and message.name not in ('attach', 'commit', 'frame', 'get_popup', 'get_toplevel', 'get_subsurface') and (target.waiting or new):
+            waiting = found.pop()
+            waiting.messages.append((target, message, arguments))
+            waiting.used.update(objects)
+            if new:
+                new.waiting = waiting
+            return True
+        for waiting in found:                           # not the main window: a cursor, a menu, a part of a window
+            self.stop_waiting(guest, waiting)
+        return False
+
+    def stop_waiting(self, guest, waiting):
+        guest.waiting.remove(waiting)
+        for handle in guest.objects.values():
+            if handle.waiting is waiting:
+                handle.waiting = None
+        for entry in waiting.messages:
+            self.pass_on(*entry)
+
+    def pass_on(self, target, message, arguments):
+        host, window, guest, name = target.host, self.window, target.guest, message.name
+        objects = [value for kind, value in zip(message.kinds, arguments) if kind == 'o' and value]
+        if not host or any(not value.host for value in objects):
+            close_fds(message, arguments)
+            if message.destroys:
+                if host:
+                    self.destroy(host)
+                else:
+                    guest.forget(target)
+            return
+        if host is self.bound.get('xdg_wm_base') and name in ('destroy', 'pong'):
+            if name == 'destroy':
+                guest.forget(target)
+            return
+        if message.since > host.version:                # see NEWER
+            if name == 'offset':
+                host.offset = arguments
+            return                                      # the others only move menus that are open
+        if name == 'attach' and host.offset:            # this is how older versions say it
+            arguments[1:], host.offset = host.offset, None
+        if name in ('set_title', 'set_app_id') and target.interface.name == 'xdg_toplevel':
+            app_id, _, mode = arguments[0].rstrip(b'\0').decode(errors='replace').partition(':')
+            if window and host is window.toplevel and name == 'set_app_id' and app_id == APP_ID and mode:   # fake-screen.c
+                self.set_name(host, mode)
+            return
+        if window and host in window.parts():
+            if message.destroys:
+                if host is window.decoration:
+                    self.detach(host)
+                else:
+                    self.leave_window()
+                guest.forget(target)
+                return
+            if not self.to_window(window, host, name, arguments):
+                return
+        elif window and host.of_window and name == 'set_destination':
+            window.destination = arguments if arguments[0] < 1 << 31 else None      # -1 means no size
+        elif window and name == 'get_toplevel_decoration' and arguments[1].host is window.toplevel and window.decoration:
+            self.detach(window.decoration)
+            window.decoration.handle, arguments[0].host = arguments[0], window.decoration
+            if 'mode' in window.last:
+                guest.event(arguments[0], 'configure', *window.last['mode'])
+            return
+
+        if target.feedback and name == 'commit':
+            self.create(host, 'frame', 'wl_callback').feedback, target.feedback = target.feedback, []
+
+        of_window = host.of_window or any(value.host.of_window for value in objects)
+        translated, new = [], None
+        for kind, value in zip(message.kinds, arguments):
+            if kind == 'n':
+                new = value = self.new_host_object(value.interface, host.version, value)
+                new.of_window = of_window
+                if message.size:
+                    new.size = [arguments[index] for index in message.size]
+            elif kind == 'o' and value:
+                value = value.host
+            translated.append(value)
+        if message.size and not new:
+            host.size = [arguments[index] for index in message.size]        # zwp_linux_buffer_params_v1.create
+        self.request(host, message, *translated)
+        if message.destroys and target.id >= SERVER_IDS:    # the host uses these numbers again without telling
+            self.detach(host)
+            guest.forget(target)
+        if name == 'get_toplevel':                      # not the first window of this guest
+            self.set_name(new)
+        elif name == 'get_toplevel_decoration' and window and arguments[1].host is window.toplevel:
+            window.decoration = new
+        elif name == 'commit' and window and host is window.surface and window.attached:
+            window.attached = None
+            if window.fresh:
+                window.fresh = False
+                self.send_focus()
+                if window.last.get('configure', window.size)[:2] != [*window.size]:
+                    self.send_state()                   # wlroots does not listen yet when it gets the size for the first time
+                if not window.first:
+                    window.first, window.first_time = [*window.size], time.monotonic()
+                    if MAXIMIZED:                       # not earlier, or else labwc gives the window the size of this picture
+                        self.request(window.toplevel, 'set_maximized')
+
+    def to_window(self, window, host, name, arguments):
+        """look at a request for the window, before the host gets it. Returns False if the host should not get it"""
+        if name == 'ack_configure':
+            return arguments[0] != FAKE_SERIAL
+        if name == 'set_window_geometry':
+            window.geometry, window.own_geometry = arguments, True
+        elif name == 'set_buffer_scale':
+            window.scale = arguments[0]
+        elif name == 'attach':
+            if host.version >= 5:
+                arguments[1:] = 0, 0                    # not allowed there, but a guest with an older version may do it
+            if arguments[0]:
+                window.attached = arguments[0].host
+            elif window.shown:                          # the guest hides its window
+                self.make_black()
+                self.request(window.surface, 'commit')
+                window.fresh, window.ready, window.attached, window.hiding = True, False, None, True
+                return False
+        elif name == 'commit':
+            if window.hiding and not window.attached:   # do not answer this one: wlroots only listens after it, and would wait forever when it turns its screen on again
+                window.hiding = False
+                return False
+            window.hiding = False
+            if window.attached:
+                window.shown = True
+                if window.destination:
+                    window.size = tuple(window.destination)
+                elif window.attached.size:
+                    window.size = tuple(max(1, number // window.scale) for number in window.attached.size)
+                if window.geometry and not window.own_geometry and window.geometry != [0, 0, *window.size]:
+                    window.geometry = [0, 0, *window.size]      # the one of the last guest does not fit
+                    self.request(window.xdg_surface, 'set_window_geometry', *window.geometry)
+            elif window.fresh and window.shown:
+                if not window.ready:
+                    self.send_state()
+                return False
+        return True
+
+    # ---------- from the host to the guest ----------
+
+    def from_host(self, number, opcode, data):
+        target = self.objects.get(number)
+        if not target or opcode >= len(target.interface.events):
+            raise ValueError(f'unknown message {opcode} from object {number} of the host')
+        message = target.interface.events[opcode]
+
+        def get_object(number):
+            return self.objects.get(number, False) if number else None
+
+        def new_object(number, arguments):
+            new = self.objects[number] = HostObject(number, INTERFACES[message.new], target.version)
+            new.size = target.size
+            return new
+
+        arguments = read(message, data, self.host.fds, get_object, new_object)
+        if not self.for_relay(target, message.name, arguments) and not self.to_guest(target, message, arguments):
+            close_fds(message, arguments)
+            for kind, value in zip(message.kinds, arguments):
+                if kind == 'n':
+                    self.destroy(value)
+
+    def for_relay(self, target, name, arguments):
+        """events that are not for one guest. Returns False if a guest should get it"""
+        window, interface = self.window, target.interface.name
+        if target is self.display:
+            if name == 'error':
+                raise ConnectionError(f'error of the host about {arguments[0] and arguments[0].interface.name}: {arguments[2]}')
+            gone = self.objects.pop(arguments[0], None)
+            self.free.append(arguments[0])
+            if gone and gone.handle:
+                gone.handle.host = None
+                gone.handle.guest.forget(gone.handle)
+        elif target is self.registry:
+            if name == 'global':
+                interface = arguments[1][:-1].decode()
+                if interface not in INTERFACES or interface in HIDDEN:
+                    return True
+                self.globals[arguments[0]] = interface, min(arguments[2], INTERFACES[interface].version)
+                for guest in self.guests:
+                    for registry in guest.registries:
+                        self.send_globals(registry, arguments[0])
+            elif self.globals.pop(arguments[0], None):
+                for guest in self.guests:
+                    for registry in guest.registries:
+                        guest.event(registry, name, arguments[0])
+        elif target.feedback:                           # the answer to the frame callback in pass_on
+            now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            seconds, nanoseconds = divmod(now, 10 ** 9)
+            for handle in target.feedback:
+                if handle.guest in self.guests:
+                    handle.guest.event(handle, 'presented', seconds >> 32, seconds, nanoseconds, self.refresh, 0, 0, 0)
+                    handle.guest.forget(handle)
+        elif name == 'release' and not target.handle:   # the black picture is not needed anymore
+            self.destroy(target)
+        elif name == 'ping':
+            self.request(target, 'pong', arguments[0])
+        elif interface == 'xdg_toplevel' and name == 'close':
+            self.close_window()
+            return not target.handle
+        elif window and target in window.parts():
+            waits = not window.guest or not window.ready
+            if target is window.decoration:
+                window.last['mode'] = arguments
+                return not target.handle
+            if target is window.xdg_surface:
+                if waits:                               # the size was remembered, that is enough for now
+                    self.request(target, 'ack_configure', arguments[0])
+                return waits
+            if target is window.surface and name in ('enter', 'leave'):
+                if arguments[0]:
+                    (window.outputs.add if name == 'enter' else window.outputs.discard)(arguments[0])
+                return window.fresh
+            window.last[name] = arguments
+            if target is window.toplevel and name == 'configure' and not (arguments[0] and arguments[1]):
+                arguments[:2] = window.geometry[2:] if window.geometry and window.own_geometry else window.size
+            elif target is window.toplevel and name == 'configure' and not MAXIMIZED and arguments[:2] == window.first and time.monotonic() - window.first_time < 1:
+                arguments[:2] = SIZE                    # wlroots always starts with 1280x720, and the host only repeats that. It does not know the size from the settings
+            return waits
+        else:
+            return False
+        return True
+
+    def to_guest(self, target, message, arguments):
+        """returns False if no guest gets it"""
+        handle, name, interface = target.handle, message.name, target.interface.name
+        window = self.window
+        if message.destroys:
+            target.destroyed = True
+        if interface == 'wl_output' and name == 'mode' and arguments[3]:
+            self.refresh = 10 ** 12 // arguments[3]
+        if interface in ('wl_pointer', 'wl_keyboard', 'wl_touch'):
+            # these events go to all guests, but only one has the window
+            if name in ('enter', 'down'):
+                surface = arguments[1 if name == 'enter' else 2]
+                if name == 'enter':
+                    known = target.focus and interface == 'wl_keyboard'
+                    target.focus = arguments if window and surface is window.surface else None
+                    if interface == 'wl_keyboard':
+                        self.keyboard_focus = target.focus
+                        if known and target.focus and not target.muted:
+                            return False                # focus_keyboard was faster
+                target.muted = not surface or not surface.handle or not handle or surface.handle.guest is not handle.guest or (surface.of_window and window.fresh)
+            elif name == 'leave':
+                target.focus = None
+                if interface == 'wl_keyboard':
+                    self.keyboard_focus = None
+            elif name == 'modifiers':
+                target.modifiers = arguments
+            if target.muted and name not in ('keymap', 'repeat_info', 'modifiers'):
+                return False
+        if not handle or message.since > handle.version:
+            return False
+        guest, translated = handle.guest, []
+        for kind, value in zip(message.kinds, arguments):
+            if kind == 'o' and value is not None:
+                if not value or not value.handle or value.handle.guest is not guest:
+                    return False
+                value = value.handle.id
+            elif kind == 'n':
+                new = Handle(guest, guest.server_id(), value.interface, handle.version)
+                guest.objects[new.id], new.host, value.handle = new, value, new
+                value = new.id
+            translated.append(value)
+        guest.send(handle.id, message, translated)
+        if name == 'keymap' and not target.focus and window and window.guest is guest and not window.fresh:
+            self.focus_keyboard(target)
+        return True
+
+    # ---------- both ----------
+
+    def receive(self, connection):
+        if connection is self.host:
+            for entry in connection.receive():
+                self.from_host(*entry)
+        elif connection in self.guests:
+            for entry in connection.receive():
+                self.from_guest(connection, *entry)
+
+    def failed(self, connection, error):
+        if connection is self.host:
+            print(f'lost the connection to the host: {error}', flush=True)
+            selector.unregister(connection.sock)
+            connection.close()
+            self.host = None
+            for guest in list(self.guests):
+                self.remove_guest(guest)
+        else:
+            if str(error) != 'disconnected' and not isinstance(error, (ConnectionResetError, BrokenPipeError)):
+                print(f'closed the connection of a guest: {error!r}', flush=True)
+            self.remove_guest(connection)
+
+def watch(connection, relay):
+    selector.register(connection.sock, selectors.EVENT_READ, connection)
+
+listener = socket.socket(socket.AF_UNIX)
+if os.path.exists(path):
+    os.unlink(path)
+listener.bind(path)
+os.chmod(path, 0o666)                                   # users of the guest have other ids. On the host, only this user can get into the folder
+listener.listen()
+selector = selectors.DefaultSelector()
+selector.register(listener, selectors.EVENT_READ, None)
+relay = Relay()
+while not relay.closing or relay.guests:
+    for key, events in selector.select():
+        connection = key.data
+        if connection is None:
+            sock, _ = listener.accept()
+            try:
+                if relay.closing:
+                    raise ConnectionError('the window was closed')
+                relay.add_guest(sock)
+            except OSError as error:
+                print(f'refused a guest: {error}', flush=True)
+                sock.close()
+        elif events & selectors.EVENT_READ:
+            try:
+                relay.receive(connection)
+            except Exception as error:                  # one broken guest must not take the window with it
+                if not isinstance(error, OSError):
+                    traceback.print_exc()
+                relay.failed(connection, error)
+    for connection in [*relay.guests, relay.host]:
+        try:
+            if connection and connection.flush() != connection.stuck:
+                connection.stuck = not connection.stuck
+                selector.modify(connection.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if connection.stuck else 0), connection)
+        except OSError as error:
+            relay.failed(connection, error)
+if relay.host:
+    relay.host.sock.setblocking(True)
+    relay.host.flush()

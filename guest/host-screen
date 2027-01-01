@@ -1,0 +1,25 @@
+#a part of session-wrapper and compositor: the window of vdesktop and the graphics driver
+if [ "$XDG_SESSION_TYPE" = wayland ];then
+  #a wlroots compositor (labwc, wayfire) that finds one of these opens a window there instead of looking for a monitor
+  if [ -S /run/vdesktop/wayland.sock ];then
+    export WAYLAND_DISPLAY=/run/vdesktop/wayland.sock WLR_BACKENDS=wayland #phosh asks for a monitor, unless this is set
+  elif [ -S /run/vdesktop/host-x11.sock ];then
+    ln -sf /run/vdesktop/host-x11.sock "/tmp/.X11-unix/X$HOST_X_NUMBER"
+    export DISPLAY=":$HOST_X_NUMBER" XAUTHORITY=/run/vdesktop/xauthority WLR_BACKENDS=x11
+  fi
+fi
+
+#the driver files of the host. (see nvidia_prepare in vdesktop)
+if [ -f /run/vdesktop/nvidia/environment ];then
+  export $(cat /run/vdesktop/nvidia/environment)
+fi
+
+#the vulkan driver of the raspberry pi gets the memory for its windows from the monitor device, which a guest must not have, so programs would crash. Use the vulkan driver that runs on the CPU
+#opengl does not have this problem and stays on the GPU
+if readlink /sys/class/drm/renderD*/device/driver | grep -q '/v3d$' ;then
+  vulkan_driver="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | tr '\n' ':')"
+  #older programs only know the second name
+  [ -z "$vulkan_driver" ] || export VK_DRIVER_FILES="$vulkan_driver" VK_ICD_FILENAMES="$vulkan_driver"
+  #programs that use wgpu, like all of the cosmic desktop, would then draw with the CPU. They can use opengl too
+  export WGPU_BACKEND=gl
+fi

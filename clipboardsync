@@ -1,48 +1,259 @@
-#!/bin/bash
-#this script uses xsel to synchronize the clipboards of the host X server and the guest's Xephyr window.
+#!/usr/bin/python3 -I
+"""Keep the clipboards of the host and the guest the same, in both directions. Runs on the host, started by vdesktop
+usage: clipboardsync HOST_DISPLAY GUEST_DISPLAY
+A display is a wayland socket (/run/user/1000/wayland-0) or an X display (:0). Exits when the guest display is gone.
 
-errorexit(){
-  echo $1
-  exit 1
-}
+Wayland programs normally only get the clipboard while they have the keyboard, so wl-paste may open a window for a moment, which takes the keyboard away from what you are typing in.
+data_control is meant for this, but it has two names: older compositors have the one of wlroots, newer ones ext. Their messages are the same.
+When something is copied, the other side is only told which types there are. When it wants one, its pipe is given to the program that has the data, so this works for pictures too."""
+import atexit, glob, os, selectors, signal, socket, struct, subprocess, sys, threading, time
 
-[ ! -f /usr/bin/xsel ] && errorexit "xsel not installed!"
+MANAGERS = 'ext_data_control_manager_v1', 'zwlr_data_control_manager_v1'
+MARK = 'application/x-vdesktop'                         # is in everything that was copied from the other side, to not copy it back
+TEXT = 'text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING', 'TEXT'
+SECRET = 'x-kde-passwordManagerHint'
+MAX_TEXT = 1 << 24
+selector = selectors.DefaultSelector()
 
-hostdisplay=':0'
-guestdisplay=':1'
+def string(text):
+    data = text.encode() + b'\0'
+    return struct.pack('=I', len(data)) + data + bytes(-len(data) % 4)
 
-while ! xsel --display $guestdisplay -b -o &>/dev/null;do
-  sleep 1
-done
-echo "Guest X server started. Running..."
+def read_string(data):
+    return data[4:4 + struct.unpack_from('=I', data)[0] - 1].decode(errors='replace')
 
-#update guest's clipboard at startup
-xsel --display $hostdisplay -b -o | xsel --display $guestdisplay -b -i
+def write(fd, data):
+    """the reader may be slow"""
+    def run():
+        try:
+            with open(fd, 'wb') as file:
+                file.write(data)
+        except OSError:
+            pass
+    threading.Thread(target=run, daemon=True).start()
 
-guestprevclip="$(xsel --display $guestdisplay -b -o)"
-hostprevclip="$(xsel --display $hostdisplay -b -o)"
+class Copied:
+    """something that was copied on one side"""
+    def __init__(self, side, types, offer=None, text=None):
+        self.side, self.types, self.offer, self.text = side, types, offer, text
 
-while true;do
-  xsel --display $guestdisplay -b -o &>/dev/null || exit 0
-  xsel --display $hostdisplay -b -o &>/dev/null || exit 0
-  guestcurclip="$(xsel --display $guestdisplay -b -o)"
-  hostcurclip="$(xsel --display $hostdisplay -b -o)"
-  
-  #if host's clipboard was changed this time
-  if [ "$hostcurclip" != "$hostprevclip" ];then
-    #update the guest's clipboard
-    xsel --display $hostdisplay -b -o | xsel --display $guestdisplay -b -i
-    
-    #if guest's clipboard was changed this time
-  elif [ "$guestcurclip" != "$guestprevclip" ];then
-    #update the host's clipboard
-    xsel --display $guestdisplay -b -o | xsel --display $hostdisplay -b -i
-  fi
-  
-  #shift register
-  guestprevclip="$guestcurclip"
-  hostprevclip="$hostcurclip"
-  
-  #wait a bit between each loop sequence
-  sleep 0.1
-done
+    def give(self, kind, fd):
+        """write it to fd"""
+        if self.offer:
+            self.side.send(self.offer, 0, string(kind), fd) # receive
+            os.close(fd)
+        else:
+            write(fd, self.text if self.text and kind in TEXT else b'')
+
+    def share(self):
+        """put it on the clipboard of the other side"""
+        self.side.copied = self
+        if self.side.other:
+            self.side.other.take(self)
+
+    def keep_text(self):
+        """also remember the text, because it is gone when the program that has it exits"""
+        kind = next((kind for kind in TEXT if kind in self.types), None)
+        if not kind or SECRET in self.types:
+            return
+        reader, writer = os.pipe()
+        os.set_blocking(reader, False)
+        data = bytearray()
+        def read():
+            part = os.read(reader, 65536)
+            data.extend(part)
+            if part and len(data) <= MAX_TEXT:
+                return
+            selector.unregister(reader)
+            os.close(reader)
+            if data and not part:
+                self.text = bytes(data)
+                if isinstance(self.side.other, X11) and self.side.copied is self:
+                    self.side.other.take(self)
+        selector.register(reader, selectors.EVENT_READ, read)
+        self.give(kind, writer)
+
+class X11:
+    """there is no simple way to wait for a change, so look every half second. Only text"""
+    def __init__(self, display, xauthority=None):
+        self.environment = {**os.environ, 'XAUTHORITY': xauthority} if xauthority else None
+        self.command = ['xclip', '-display', display, '-selection', 'clipboard']
+        self.socket = '/tmp/.X11-unix/X' + display[1:].split('.')[0]
+        self.other = self.copied = self.text = None
+        self.look()
+
+    def look(self):
+        if not os.path.exists(self.socket):
+            raise ConnectionError('disconnected')
+        try:
+            text = subprocess.run([*self.command, '-o'], env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2).stdout
+        except subprocess.TimeoutExpired:
+            return
+        # nothing also means that it is a picture
+        if text and text != self.text:
+            self.text = text
+            Copied(self, TEXT, text=text).share()
+
+    def take(self, copied):
+        if copied.text:                                 # if not, keep_text does this again when it has the text
+            self.text = copied.text
+            subprocess.run([*self.command, '-i'], env=self.environment, input=copied.text, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+class Wayland:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(path)
+        self.path, self.other, self.copied = path, None, None
+        self.buffer, self.fds, self.last_id = b'', [], 1
+        self.globals, self.offers, self.sources = {}, {}, {}
+        self.source = self.device = None
+        self.registry = self.new_id()
+        self.send(1, 1, self.registry)                  # wl_display.get_registry
+        self.wait()
+        manager = next((name for name in MANAGERS if name in self.globals), None)
+        if not manager or 'wl_seat' not in self.globals:
+            raise NotImplementedError(f'{path} does not let other programs use its clipboard')
+        self.manager, seat, self.device = self.bind(manager), self.bind('wl_seat'), self.new_id()
+        self.send(self.manager, 1, struct.pack('=II', self.device, seat)) # get_data_device
+        self.wait()
+        selector.register(self.sock, selectors.EVENT_READ, self.receive)
+
+    def new_id(self):
+        self.last_id += 1
+        return self.last_id
+
+    def bind(self, name):
+        new = self.new_id()
+        self.send(self.registry, 0, struct.pack('=I', self.globals[name]) + string(name) + struct.pack('=II', 1, new))
+        return new
+
+    def send(self, number, opcode, data=b'', fd=None):
+        if isinstance(data, int):
+            data = struct.pack('=I', data)
+        socket.send_fds(self.sock, [struct.pack('=IHH', number, opcode, 8 + len(data)) + data], [] if fd is None else [fd])
+
+    def wait(self):
+        """until everything that was sent is answered"""
+        self.callback = self.new_id()
+        self.send(1, 0, self.callback)                  # wl_display.sync
+        while self.callback:
+            self.receive()
+
+    def receive(self):
+        data, fds, _, _ = socket.recv_fds(self.sock, 65536, 253, socket.MSG_CMSG_CLOEXEC)
+        if not data:
+            raise ConnectionError('disconnected')
+        self.fds += fds
+        self.buffer += data
+        while len(self.buffer) >= 8:
+            number, opcode, size = struct.unpack_from('=IHH', self.buffer)
+            if size < 8:
+                raise ConnectionError('broken message')
+            if len(self.buffer) < size:
+                break
+            data, self.buffer = self.buffer[8:size], self.buffer[size:]
+            self.event(number, opcode, data)
+
+    def event(self, number, opcode, data):
+        value = struct.unpack_from('=I', data)[0] if data else None
+        if number == 1 and opcode == 0:                 # wl_display.error
+            raise ConnectionError(read_string(data[8:]))
+        elif number == self.registry and opcode == 0:   # global
+            self.globals.setdefault(read_string(data[4:]), value)
+        elif number == self.callback:                   # done
+            self.callback = None
+        elif number == self.device and opcode == 0:     # data_offer, followed by its types
+            self.offers[value] = []
+        elif number == self.device and opcode == 1:     # selection
+            self.selection(value)
+        elif number == self.device and opcode == 2:     # finished
+            raise ConnectionError('disconnected')
+        elif number == self.device and opcode == 3:     # primary_selection, the text that is marked with the mouse
+            self.forget(value)
+        elif number in self.offers:
+            self.offers[number].append(read_string(data))
+        elif number in self.sources and opcode == 0:    # send
+            self.sources[number].give(read_string(data), self.fds.pop(0))
+        elif number in self.sources:                    # cancelled, something else was copied
+            del self.sources[number]
+            self.send(number, 1)
+            if self.source == number:
+                self.source = None
+
+    def forget(self, offer):
+        if self.offers.pop(offer, None) is not None:
+            self.send(offer, 1)
+
+    def selection(self, offer):
+        if self.copied and self.copied.offer:
+            self.forget(self.copied.offer)
+            self.copied.offer = None
+        types = self.offers.get(offer, [])
+        if not types or MARK in types:
+            self.forget(offer)
+            return
+        copied = Copied(self, types, offer)
+        copied.share()
+        copied.keep_text()
+
+    def take(self, copied):
+        self.source = self.new_id()
+        self.sources[self.source] = copied
+        self.send(self.manager, 0, self.source)         # create_data_source
+        for kind in [*copied.types, MARK]:
+            self.send(self.source, 0, string(kind))
+        self.send(self.device, 0, self.source)          # set_selection
+
+def x_server_of(path):
+    """gnome lets no other program use its clipboard, but the X server inside of it has the same one. xclip only finds servers in the usual folder, so make a link there. path: the wayland socket of gnome"""
+    global link
+    root, folder, user = path.partition('/run/user/')[0], os.path.dirname(path), os.stat(path).st_uid
+    # with its developer window, gnome shares the clipboard by itself
+    if not os.path.exists(root + '/run/vdesktop/fake-screen.so'):
+        return
+    sockets = [name for name in glob.glob(root + '/tmp/.X11-unix/X*') if os.stat(name).st_uid == user]
+    passwords = glob.glob(folder + '/.mutter-Xwaylandauth*')
+    if not sockets or not passwords:
+        return
+    number = next(number for number in range(200, 1000) if not os.path.lexists(f'/tmp/.X11-unix/X{number}'))
+    link = f'/tmp/.X11-unix/X{number}'
+    os.symlink(min(sockets, key=lambda name: int(name.rpartition('X')[2])), link)
+    return X11(f':{number}', max(passwords, key=os.path.getmtime))
+
+def connect(display):
+    return X11(display) if display.startswith(':') else Wayland(display)
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+link = None
+atexit.register(lambda: link and os.unlink(link))
+try:
+    host = connect(sys.argv[1])
+except NotImplementedError:
+    host = X11(os.environ['DISPLAY'])                   # Xwayland has the same clipboard
+try:
+    guest = connect(sys.argv[2])
+except NotImplementedError:
+    guest = x_server_of(sys.argv[2])
+    while not guest and os.path.exists(sys.argv[2]):
+        time.sleep(5)
+    if not guest:
+        sys.exit()
+
+host.other, guest.other = guest, host
+if host.copied:                                         # the guest starts with the clipboard of the host
+    guest.take(host.copied)
+elif guest.copied:
+    guest.copied.share()
+try:
+    polled = [side for side in (host, guest) if isinstance(side, X11)]
+    while True:
+        for key, _ in selector.select(0.5 if polled else None):
+            key.data()
+        for side in polled:
+            side.look()
+except (ConnectionError, BrokenPipeError):
+    pass
+finally:
+    # what was copied in the guest stays on the clipboard of the host
+    if isinstance(host, Wayland) and host.source and host.sources[host.source].text:
+        subprocess.run(['wl-copy', '--type', 'text/plain'], input=host.sources[host.source].text, env={**os.environ, 'WAYLAND_DISPLAY': host.path}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

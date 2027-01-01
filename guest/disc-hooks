@@ -1,0 +1,29 @@
+#!/bin/sh
+#runs inside the guest before its init, for installation discs that were made with dracut: do what their initramfs does to the system before it starts, like creating the user
+#these scripts come from the initramfs of the disc. They use a few functions of dracut, and expect the new system in the folder NEWROOT
+export NEWROOT=/
+getarg() { #output the value of an option from the boot menu of the disc. Fails if it is not there
+  name="${1%=}"
+  for option in $(cat /run/vdesktop/kernel-options) ;do
+    case "$option" in
+      "$name="*) echo "${option#*=}"; return 0 ;;
+      "$name") return 0 ;;
+    esac
+  done
+  return 1
+}
+getargbool() { #is this option on? $1: what it is if nothing is set
+  default="$1"
+  shift
+  value="$(getarg "$1")" || return $((! default))
+  case "$value" in
+    0|no|off) return 1 ;;
+  esac
+}
+info() { :; }
+warn() { echo "$*"; }
+
+for file in /run/vdesktop/hooks/*.sh ;do
+  (. "$file") >/run/vdesktop-hooks.log 2>&1
+done
+exit 0

@@ -1,0 +1,13 @@
+#!/bin/bash
+#test one image from a fresh boot: first-run wizard, desktop, close the window. Usage: test-image NAME image.img
+#screenshots go to scratchpad/oobe-NAME. Everything uses NAME, so several can run at the same time
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+export VDESKTOP_MACHINE_NAME="$1" VDESKTOP_SCREEN="$1" VDESKTOP_CHANGES=test
+result=FAIL
+if "$DIRECTORY/start-test" "$2" && "$DIRECTORY/oobe" "$DIRECTORY/../scratchpad/oobe-$1" && "$DIRECTORY/close-test" ;then
+  result=PASS
+fi
+"$DIRECTORY/stop-test" 2>/dev/null
+"$DIRECTORY/test-screen" stop
+echo "$result: $1"
+[ $result == PASS ]

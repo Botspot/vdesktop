@@ -1,0 +1,20 @@
+#!/bin/sh
+#runs inside the guest at the start: give it the device files of its virtual drive. Containers have no udev that would do this
+#the ones for partitions are made in advance, because the installer creates the partitions later
+
+#some installers refuse to start without the device mapper. The real one would let them reach the drives of the host, so give them one that does nothing
+mkdir -p /dev/mapper /run/udev/data
+ln -s ../null /dev/mapper/control
+
+#a text console for openvt, see syscall-helper
+ln -s null /dev/tty63
+
+for file in /run/vdesktop/drive/* ;do
+  name="/dev/$(basename "$file")"
+  #with a user namespace, making device files is not allowed, but mounting existing ones is
+  cp -a "$file" "$name" 2>/dev/null || { touch "$name"; mount --bind "$file" "$name"; }
+done
+
+#parted finds out the type of a drive from the name of its driver, and installers skip a type that it does not know. Use the name from virtual machines
+sed 's/ nbd$/ virtblk/' /proc/devices > /run/vdesktop/devices
+mount --bind /run/vdesktop/devices /proc/devices

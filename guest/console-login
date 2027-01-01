@@ -1,0 +1,45 @@
+#!/bin/sh
+#runs inside the guest as the console service: log in to the terminal that vdesktop was started from
+#the user is looked up every time because the first-run wizard renames it
+. /run/vdesktop/config
+
+#this terminal takes the place of the first virtual terminal, so do what the system does there. (raspi-config and installation discs set up automatic login like this)
+#debian discs do it with a generator, which wants to see the options from the boot menu of the disc in /proc/cmdline
+live=/usr/lib/systemd/system-generators/live-config-getty-generator
+[ -x $live ] && [ -f /run/vdesktop/kernel-options ] &&
+  unshare -m sh -c "mount --bind /run/vdesktop/kernel-options /proc/cmdline && $live /run/vdesktop-live" >/dev/null 2>&1
+user="$(cat /etc/systemd/system/getty@tty1.service /etc/systemd/system/getty@tty1.service.d/*.conf /etc/systemd/system/getty@.service.d/*.conf /run/vdesktop-live/getty@tty1.service.d/*.conf 2>/dev/null |
+  sed -n 's/^ExecStart=.* \(--autologin\|-a\)[ =]*\([^ ]*\).*/\2/p' | tail -n1)"
+getent passwd "$user" >/dev/null || user=''
+
+locked() { #is there no password that would let this user in?
+  case "$( (getent shadow "$1" 2>/dev/null || grep "^$1:" /etc/shadow) | cut -d: -f2)" in #getent of alpine does not know passwords
+    ''|'*'*|'!'*) return 0 ;;
+  esac
+  return 1
+}
+#the first user has number 1000 almost everywhere, but 10000 in postmarketos
+first="$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ "/(nologin|false)$" {print $3, $1}' | sort -n | sed -n '1s/.* //p')"
+#nobody has a password before the system is set up. Without this, there would be no way in
+if [ -z "$user" ] && locked "$first" && locked root ;then
+  user=root
+  [ ! -z "$first" ] || echo "
+This system has no user yet, and nobody can log in. If no setup program appears, create a user here:
+  useradd -m -u 1000 -s /bin/bash -G $(getent group sudo wheel | head -n1 | cut -d: -f1) <name>; passwd <name>; systemctl restart display-manager
+"
+fi
+#game consoles start their menu from the login of the first virtual terminal. They check its name, and login would remove the variables for fake-screen.c
+#the login itself must not see that name, or else logind refuses the session. fake-screen.c changes it when the shell starts
+if [ ! -z "$user" ] && [ "$NO_SEAT" = yes ] && grep -rqs /dev/tty1 /etc/profile /etc/profile.d /etc/bash.bashrc /etc/bashrc.d "$(getent passwd "$user" | cut -d: -f6)"/.bash_profile "$(getent passwd "$user" | cut -d: -f6)"/.bashrc "$(getent passwd "$user" | cut -d: -f6)"/.profile ;then
+  if [ ! -e /dev/tty1 ];then
+    touch /dev/tty1
+    mount --bind /dev/console /dev/tty1
+    { cat /etc/environment
+      echo "LD_PRELOAD=/run/vdesktop/fake-screen.so
+VDESKTOP_NO_SEAT=yes
+VDESKTOP_TERMINAL=/dev/tty1"; } > /run/vdesktop-environment
+    mount --bind /run/vdesktop-environment /etc/environment
+  fi
+fi
+[ -z "$user" ] && set -- || set -- --autologin "$user"
+exec /sbin/agetty --noclear --keep-baud "$@" console 115200,38400,9600 "${TERM:-linux}"

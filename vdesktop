@@ -1,598 +1,2705 @@
 #!/bin/bash
-DIRECTORY="$(readlink -f $(dirname $0))"
 
-function error {
-  echo -e "\e[91m$1\e[39m"
+#VDESKTOP - boot the operating system on a disk image, drive or folder in a window, sharing the kernel of this one
+
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+config="${XDG_CONFIG_HOME:-$HOME/.config}/vdesktop" #everything that belongs to the user is outside of $DIRECTORY, so that it can be deleted and cloned again
+
+sudo_mount() { #mount without its hint about a changed fstab, which only appears if its errors go directly to a terminal. Nothing here uses fstab
+  sudo mount "$@" 2>&1 | cat >&2
+  return ${PIPESTATUS[0]}
+}
+
+error() { #red text and exit 1
+  echo -e "\e[91m$1\e[0m" 1>&2
   exit 1
 }
 
-CURRENT_VER="$(wget -qO- https://raw.githubusercontent.com/Botspot/vdesktop/master/version)"
-LOCAL_VER="$(head -n 1 "${DIRECTORY}/version")"
-if [ ! -z "$CURRENT_VER" ] && [ ! -z "$LOCAL_VER" ] && [ "$CURRENT_VER" -gt "$LOCAL_VER" ];then
-  echo -en "Version ${CURRENT_VER} is available. Would you like to download it? [Y/n] " | fold -s
-  read yesno -t 20 -n 1
-  if [[ "$yesno" == "y" ]]; then
-    echo -e "OK. Downloading Vdesktop."
-    if [ -e "${DIRECTORY}.new" ];then
-      gio trash "${DIRECTORY}.new"
-      echo "Moved ${DIRECTORY}.new to Trash. Just letting you know."
+warning() { #yellow text
+  echo -e "\e[93m\e[5m◢◣\e[25m WARNING: $1\e[0m" 1>&2
+}
+
+status() { #cyan text to indicate what is happening
+  
+  #detect if a flag was passed, and if so, pass it on to the echo command
+  if [[ "$1" == '-'* ]] && [ ! -z "$2" ];then
+    echo -e $1 "\e[96m$2\e[0m" 1>&2
+  else
+    echo -e "\e[96m$1\e[0m" 1>&2
+  fi
+}
+
+status_green() { #announce the success of a major action
+  echo -e "\e[92m$1\e[0m" 1>&2
+}
+
+usage() { #explain how to run this script and list what could be booted
+  echo "Open the window:    vdesktop
+Boot a disk image:  vdesktop ~/raspios-trixie-arm64.img
+Boot a USB drive:   vdesktop /dev/sda
+Boot a directory:   vdesktop ~/raspbian-stretch/
+Boot from the web:  vdesktop https://downloads.raspberrypi.com/raspios_arm64_latest
+
+A second word specifies what to do:
+  gui            boot like a real computer does, with a window for the desktop (default)
+  cli            boot without a desktop, in this terminal
+  install <file> boot an installation disc with a new, empty drive to install to. It is stored in <file>, which can be booted afterwards
+
+The original is never modified while it runs. Changes are collected in a separate change list, and the next boot continues from there.
+  files          look at the files without booting, and change them
+  check          find out if there is a system that can be booted. This changes nothing, and a drive can stay mounted
+  list           show the change lists
+  fork <name>    copy the change list to a new one. Boot the copy with: VDESKTOP_CHANGES=<name> vdesktop ...
+  rename <name>  give the change list another name
+  discard        delete the change list, to start over from the original
+  burn           write the change list into the original
+  save <file>    make a new image that includes the change list. The original stays as it is
+  delete         for links: delete the downloaded image and all of its change lists
+To try something without keeping it at all, use: VDESKTOP_DISCARD_ON_EXIT=yes vdesktop ...
+
+All other settings are explained in $DIRECTORY/settings.env. Yours are in $config/settings.env
+
+Available drives:"
+  lsblk -do PATH,MODEL,SIZE | grep -v '^/dev/\(loop\|zram\|ram\)'
+  local imgs="$(find "$HOME" "$HOME/Downloads" -maxdepth 1 -name "*.img" 2>/dev/null)"
+  [ ! -z "$imgs" ] && echo -e "\nAvailable images:\n$imgs"
+}
+
+umount_retry() { #umount $1 and everything mounted below it - try several times if it is still in use
+  local tries=0
+  while mountpoint -q "$1" ;do
+    if [ "$tries" == 10 ];then
+      warning "Could not unmount $1, unmounting it lazily."
+      sudo umount -Rl "$1"
+      break
     fi
-    sudo -u $USER git clone https://github.com/Botspot/vdesktop "${DIRECTORY}.new"
-    echo -e ""
-    NEW_VER="$(head -n 1 "${DIRECTORY}.new/version")"
-    if [ "$NEW_VER" -gt "$LOCAL_VER" ];then
-      echo -e "New version has been downloaded. Old version is located at ${DIRECTORY}.old"
-      gio trash "${DIRECTORY}.old"
-      mv -f "${DIRECTORY}/" "${DIRECTORY}.old"
-      mv -f "${DIRECTORY}.new/" "${DIRECTORY}"
-      chgrp -R $USER "${DIRECTORY}"
-      chown -R $USER "${DIRECTORY}"
-      if [ $NEW_VER -eq "$(head -n 1 "${DIRECTORY}/version")" ];then
-        echo -e "Copied to ${DIRECTORY} successfully."
-        exit 0
-      else
-        echo -e "\e[91mWas not able to copy the updated version to ${DIRECTORY}.\e[39m Run these commands to install manually:" | fold -s
-        echo -e "\nrm -r ${DIRECTORY}\ngit clone https://github.com/Botspot/vdesktop\n"
-        exit 1
+    sudo umount -R "$1" 2>/dev/null || sleep 0.5
+    tries=$((tries+1))
+  done
+}
+
+mount_units() { #some systems (home assistant) have no fstab for their other partitions, but units of systemd. Output: one 'name-of-partition folder' per line
+  sudo find "$rundir/lower"/{usr/lib,etc}/systemd/system -maxdepth 1 -type f -name '*.mount' -exec sed -sn 's+^What=/dev/disk/by-[a-z]*/++p ; s/^Where=//p ; $s/.*//p' {} + 2>/dev/null | awk 'NF == 0 {spec = ""} /^\// && spec {print spec, $1; next} NF {spec = $1}'
+}
+
+find_guest_boot() { #list the guest's other partitions, like /boot/firmware, and its btrfs subvolumes, like /home. Output: one 'partition folder options' per line. Uses $partitions
+  #the guest does not mount them itself: systemd ignores the drives in fstab when it runs in a container
+  local spec folder options partition
+  #a FAT partition somewhere else is not needed to boot, for example the recovery partition of Pop!_OS with a copy of its installation disc
+  grep -v '^ *#' "$rundir/lower/etc/fstab" 2>/dev/null | awk '$2 ~ "^/." && $2 != "/.snapshots" && $3 != "swap" && ($3 != "vfat" || $2 ~ "^/(boot|efi)") {print $1, $2, $3 == "btrfs" && match($4, /subvol=[^,]*/) ? substr($4, RSTART, RLENGTH) : "defaults"}' | cat - <(mount_units | sed 's/$/ defaults/') | while IFS=' ' read spec folder options ;do
+    spec="$(echo "${spec#*=}" | tr -d '"')" #from PARTUUID=5f2a-01 to 5f2a-01
+    for partition in $partitions ;do
+      if sudo blkid -p -o value -s PART_ENTRY_UUID -s PART_ENTRY_NAME -s UUID -s LABEL "$partition" | grep -qixF "$spec" ;then
+        echo "$partition $folder $options"
+        break
       fi
-    else
-      error "Download was not successful."
-    fi
-  else
-    echo "OK, Vdesktop will not download the new version."
-  fi
-fi
-
-if [ -z $CURRENT_VER ];then
-  echo -e "\e[33mFailed to check for updates!\e[39m"
-fi
-
-usage() {
-  echo "Available devices:"
-  lsblk -do PATH,MODEL,SIZE
-  imgs="$(find "$HOME" "$HOME/Downloads" -maxdepth 1 -name "*.img")"
-  if [ ! -z "$imgs" ];then
-    echo -e "\nAvailable imgs:\n$imgs"
-  fi
-  echo -e "
-Boot a .img file: vdesktop /home/pi/2020-08-20-raspios-buster-armhf.img
-Boot a usb drive: vdesktop /dev/sda
-Boot a directory: vdesktop /home/pi/raspbian-stretch/
-
-A second word specifies the boot mode: cli, cli-login, and gui."
-  exit 1
-}
-
-if [ -z "$1" ]; then
-  echo -e "\e[91mYou did not specify what to boot.\e[39m"
-  exitscript=1
-fi
-
-if [ $(id -u) -ne 0 ]; then
-  echo -e "\e[91mYou did not run this script as root user.\e[39m"
-  exitscript=1
-fi
-
-if [ ! -z $exitscript ] && [ $exitscript == 1 ];then
-  usage
-fi
-
-PKG_NAMES="" # list of pretty names to show user
-PKG_LIST="" # list of package names to show apt
-
-pkginstall() {
-PKG_OK=$(dpkg-query -W --showformat='${Status}\n' "$REQ_PKG"|grep "install ok installed")
-if [ "" == "$PKG_OK" ]; then
-  PKG_NAMES="${PKG_NAMES}, ${REQ_NAME}" # add user-friendly package name to list
-  PKG_LIST="${PKG_LIST} ${REQ_PKG}" # add apt-friendly package name to list
-fi
-}
-
-# ensure systemd-nspawn is installed
-REQ_PKG=systemd-container
-REQ_NAME=Systemd-nspawn
-pkginstall
-
-# ensure xephyr is installed
-REQ_PKG=xserver-xephyr
-REQ_NAME=Xephyr
-pkginstall
-
-# ensure expect is installed
-REQ_PKG=expect
-REQ_NAME=Expect
-pkginstall
-
-# delete first comma. From ", Systemd-nspawn, Xephyr and Expect" to "Systemd-nspawn, Xephyr and Expect"
-PKG_NAMES="$(sed 's/, //' <<< $PKG_NAMES)"
-# replace last comma with and. From ", Systemd-nspawn, Xephyr, Expect" to ", Systemd-nspawn, Xephyr and Expect"
-PKG_NAMES="$(sed 's/\(.*\), /\1 and /' <<< $PKG_NAMES)"
-# delete first space from apt list. From " systemd-container ..." to "systemd-container ..."
-PKG_LIST="$(sed 's/ //' <<< $PKG_LIST)"
-
-if [ ! -z "$PKG_LIST" ]; then
-  echo -n "${PKG_NAMES} "
-  
-  #grammar: 'need' or 'needs' depending on mumber of packages
-  if [ "$(wc -w <<< "$PKG_NAMES")" -gt 1 ]; then
-    echo -n "need"
-  else
-    echo -n "needs"
-  fi
-  
-  echo " to be installed for vdesktop to work. Proceed? [Y/n]"
-  read yesno
-  if [[ "$yesno" == "n" ]]; then
-    error "Goodbye!"
-  else
-    # PKG_LIST must not be in quotes so apt sees them as seperate packages
-    apt update
-    apt --force-yes --yes install $PKG_LIST || exit 1
-  fi
-fi
-
-umountmods() {
-  # unmount modifications to the guest
-  umount "${MOUNTPOINT}/etc/profile" &>/dev/null
-  umount "${MOUNTPOINT}/var/lib/dbus/machine-id" &>/dev/null
-  umount "${MOUNTPOINT}/etc/machine-id" &>/dev/null
-  
-  #unmount rootmount modifications to the guest
-  PREIFS="$IFS"
-  IFS=$'\n'
-  for file in $mountfiles
-  do
-    umount "${MOUNTPOINT}/${file}"
-    rm "${MOUNTPOINT}/${file}"
-    if [ -f "${MOUNTPOINT}/${file}" ];then
-      echo -e "\e[91mFailed to unmount ${MOUNTPOINT}/${file}!\e[39m"
-    else
-      echo -e "\e[2mUnmounted ${MOUNTPOINT}/${file}\e[0m"
-    fi
+    done
   done
-  #IFS is newline
-  #now remove all folders that were created for the files
-  madedirs="$(echo "$madedirs" | tac)" #reverse order to remove child directories first
-  for dir in $madedirs
-  do
-    rm -r "$dir" && echo -e "\e[2mRemoved $dir\e[0m"
-  done
-  
-  IFS="$PREIFS"
 }
 
-cleanup() {
-  #change background color back to black
-  printf %b '\e]11;#000000\a'
-  
-  echo -e "\e[97mHold on...\e[0m"
-  
-  sync
-  umountmods
-  echo -e "\e[97mCleaning up...\e[0m"
-  
-  kill $virglpid &>/dev/null
-  rm /tmp/.virgl_test &>/dev/null
-  
-  # Sometimes Xephyr does not close automatically after container is terminated.
-  killall Xephyr &>/dev/null
-  
-  sync
-  umount -fl "${MOUNTPOINT}/boot"
-  sync
-  umount -fl "$MOUNTPOINT"
-  sync
-  
-  if [ ! -z "$LOOP" ];then
-    losetup -d "$LOOP"
-    sync
+is_qcow2() { #is $1 a disk image of a virtual machine? Those are compressed, so a loop device cannot read them
+  [ -f "$1" ] && [ "$(head -c3 "$1" | tr -d '\0')" == QFI ]
+}
+
+root_can_read() { #network folders of the file manager (gvfs) only let their own user in
+  sudo test -r "$1"
+}
+
+nbd_connect() { #make the file $1 appear as a drive, and set connected to its name. The other arguments are for qemu-nbd
+  local number nbd_lock
+  connected=
+  sudo modprobe nbd nbds_max=4 || error "This kernel has no nbd module, which is needed for a virtual drive."
+  #keep the file manager of the host from mounting partitions while an installer works on them
+  sudo mkdir -p /run/udev/rules.d
+  echo 'KERNEL=="nbd*", ENV{UDISKS_IGNORE}="1"' | sudo tee /run/udev/rules.d/61-vdesktop.rules >/dev/null
+  sudo udevadm control --reload
+  #two guests that start at the same time must not take the same drive
+  exec {nbd_lock}>"$XDG_RUNTIME_DIR/vdesktop-nbd.lock"
+  flock $nbd_lock
+  for number in {0..3} ;do
+    [ -e "/sys/block/nbd$number/pid" ] && continue
+    sudo qemu-nbd --connect="/dev/nbd$number" "${@:2}" "$1" {nbd_lock}>&- && connected="/dev/nbd$number" && break
+  done
+  exec {nbd_lock}>&-
+  [ ! -z "$connected" ] || error "Failed to connect $1 as a drive"
+}
+
+find_squashfs() { #output the file that has the system of the installation disc in $rundir/lower
+  local file
+  for file in "$rundir/lower"/{live,casper}/filesystem.squashfs ;do
+    [ -f "$file" ] && echo "$file" && return
+  done
+  #every distribution has another folder and name for it, so take the biggest file of this type
+  find "$rundir/lower" -maxdepth 5 -type f -size +100M -printf '%s %p\n' 2>/dev/null | sort -rn | while read -r _ file ;do
+    [[ "$(sudo blkid -p -o value -s TYPE "$file")" =~ ^(squashfs|erofs)$ ]] && echo "$file" && return
+  done
+}
+
+squashfs_layers() { #output all files that belong to $1, the system on the installation disc. The first one goes on top
+  local folder="$(dirname "$1")" name="$(basename "$1")" layer
+  if [[ "$name" == rootfs.* ]];then #manjaro, artix
+    for layer in livefs mhwdfs desktopfs ;do
+      [ -f "$folder/$layer.${name#*.}" ] && echo "$folder/$layer.${name#*.}"
+    done
+    echo "$1"
+  elif compgen -G "$folder/*.live.squashfs" >/dev/null ;then #ubuntu: minimal.standard.live.squashfs belongs on top of minimal.standard.squashfs, and that one on top of minimal.squashfs
+    layer="$(sudo grep -rhom1 'layerfs-path=[^ ]*' "$rundir/lower/boot/grub" 2>/dev/null | head -n1 | cut -d= -f2)"
+    [ -f "$folder/$layer" ] || layer="$(basename "$(ls "$folder"/*.live.squashfs | head -n1)")"
+    while [ -f "$folder/$layer" ];do
+      echo "$folder/$layer"
+      layer="${layer%.squashfs}"
+      [[ "$layer" == *.* ]] || break
+      layer="${layer%.*}.squashfs"
+    done
+  elif [[ "$name" != *.* ]];then #batocera: the emulators are in another file next to it. Both have names that say nothing about their type
+    echo "$1"
+    for layer in "$folder"/* ;do
+      [[ "${layer##*/}" == *.* ]] || [ "$layer" == "$1" ] || [ "$(sudo blkid -p -o value -s TYPE "$layer")" != squashfs ] || echo "$layer"
+    done
+  else
+    echo "$1"
+  fi
+}
+
+uses_systemd() { #others start with sysvinit, openrc, runit or dinit
+  [[ "$(readlink "$MOUNTPOINT/sbin/init")" == *systemd* ]] || grep -qs libsystemd-shared "$MOUNTPOINT/sbin/init"
+}
+
+mount_original() { #mount what the user wants to boot to $rundir/lower. Input: ro or rw. Sets loop, partitions, root_partition, root_options
+  if [ -d "$original" ];then
+    sudo_mount --bind "$original" "$rundir/lower" || error "Failed to mount $original"
+    [ "$1" == ro ] && sudo_mount -o remount,bind,ro "$rundir/lower"
+  else
+    local device="$original"
+    if [ -b "$original" ] && [ "$mode" != check ];then
+      lsblk -no MOUNTPOINTS "$device" | grep -qx '/\|/boot\|/boot/firmware\|\[SWAP\]' && error "$device holds the system that is already running."
+      for mounted in $(lsblk -no MOUNTPOINTS "$device" | grep .) ;do
+        sudo umount "$mounted" || error "$device is in use: failed to unmount $mounted"
+      done
+    elif [ -f "$original.map" ] || is_qcow2 "$original" || ! root_can_read "$original" ;then
+      local file="$original" format flags=()
+      if [ -f "$original.map" ];then
+        #some of it is still on a web server. This downloads what is read
+        file="nbd+unix:///?socket=$XDG_RUNTIME_DIR/$rundir_name.sock"
+        netboot_pid="$("$DIRECTORY/netboot" serve "$original" "$XDG_RUNTIME_DIR/$rundir_name.sock" {state_fd}>&-)" || error "Failed to open $original"
+        remember netboot_pid
+      fi
+      is_qcow2 "$original" && format=qcow2 || format=raw
+      [ "$1" == ro ] && flags+=(--read-only)
+      if [ -z "$netboot_pid" ] && ! root_can_read "$original" ;then
+        #read it as this user, and pass it on through a socket. Network folders cannot lock files
+        file="nbd+unix:///?socket=$XDG_RUNTIME_DIR/$rundir_name.sock"
+        qemu-nbd --fork --socket="$XDG_RUNTIME_DIR/$rundir_name.sock" "${flags[@]}" --image-opts "driver=$format,file.driver=file,file.filename=${original//,/,,},file.locking=off" {state_fd}>&- || error "Failed to open $original"
+        format=raw
+      fi
+      nbd_connect "$file" --format=$format "${flags[@]}"
+      original_nbd="$connected"
+      remember original_nbd
+      device="$original_nbd"
+      root_can_read "$original" || sudo blockdev --setra 32768 "$device" #networks are twice as fast if much is read at once
+      sudo partprobe "$device" 2>/dev/null
+      sudo udevadm settle -t 60 #a slow network needs longer than 5 seconds to tell what is on the partitions
+    else
+      loop_flags=(-fP --show)
+      [ "$1" == ro ] && loop_flags+=(-r)
+      loop="$(sudo losetup "${loop_flags[@]}" "$original")" || error "Failed to make a loop device for $original"
+      remember loop
+      device="$loop"
+      sudo udevadm settle -t 5
+    fi
     
-    sleep 1
-    if [ ! -z "$(lsblk -p | grep "$LOOP")" ];then
-      echo -e "\e[91mFailed to remove $LOOP device!\e[39m"
+    #the root partition is the first one with an init system on it. If there is none, it might be the installation disc of a distribution, which has its system in one big compressed file
+    #with sudo, lsblk looks at the drive itself if udev is still busy. (a broken USB drive can keep it busy for minutes)
+    partitions="$(sudo lsblk -nrpo NAME,FSTYPE "$device" | awk '$2 != "" && $2 != "swap" {print $1}')"
+    local partition kind folder nested
+    root_options=defaults
+    for kind in system disc ;do
+      for partition in $partitions ;do
+        #an image of a system that was not shut down properly can only be mounted read-only with noload
+        sudo_mount -o "$1" "$partition" "$rundir/lower" 2>/dev/null || sudo_mount -o "$1,noload" "$partition" "$rundir/lower" 2>/dev/null || continue
+        if [ $kind == system ];then
+          #btrfs can hold a system in a subvolume, which looks like a folder: 'root' on Fedora, '@' on others
+          for folder in "$rundir/lower"/*/ ;do
+            [ "$(findmnt -no FSTYPE "$rundir/lower")" == btrfs ] && [ ! -L "$rundir/lower/sbin/init" ] && ( [ -L "$folder/sbin/init" ] || [ -d "$folder/ostree/deploy" ] ) || continue
+            root_options="subvol=$(basename "$folder")"
+            sudo umount "$rundir/lower"
+            sudo_mount -o "$1,$root_options" "$partition" "$rundir/lower" || error "Failed to mount $root_options of $partition"
+            break
+          done
+          #systems that are updated as a whole (ostree, like Fedora IoT and Silverblue) can have several versions of themselves in folders. Take the newest. /var is in a folder next to them
+          deployment="$(sudo find "$rundir/lower/ostree/deploy" -mindepth 3 -maxdepth 3 -type d -path '*/ostree/deploy/*/deploy/*.[0-9]' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
+          if [ ! -z "$deployment" ];then
+            [ "$1" == rw ] && error "$original has a system that is only updated as a whole, so your changes cannot be written into it."
+            sudo mkdir -p "$rundir/sysroot"
+            sudo umount "$rundir/lower"
+            sudo_mount -o "ro,$root_options" "$partition" "$rundir/sysroot" 2>/dev/null || sudo_mount -o "ro,noload,$root_options" "$partition" "$rundir/sysroot"
+            deployment="$rundir/sysroot${deployment#"$rundir/lower"}"
+            sudo_mount --bind "$deployment" "$rundir/lower" || error "Failed to open $deployment"
+          fi
+          [ -L "$rundir/lower/sbin/init" ] || [ -e "$rundir/lower/sbin/init" ] && root_partition="$partition" && break 2
+        else
+          squashfs="$(find_squashfs)"
+          if [ ! -z "$squashfs" ];then
+            [ "$1" == rw ] && error "$original is an installation disc, which cannot be changed."
+            local layer layers_on_disc lowerdir=''
+            layers_on_disc="$(squashfs_layers "$squashfs")"
+            sudo mkdir -p "$rundir/disc"
+            sudo_mount --move "$rundir/lower" "$rundir/disc" 2>/dev/null || { sudo umount "$rundir/lower"; sudo_mount -o ro "$partition" "$rundir/disc"; }
+            sudo_mount -o ro,loop "$rundir/disc${squashfs#"$rundir/lower"}" "$rundir/lower" || error "Failed to open $(basename "$squashfs") on the disc.$(sudo dmesg | tail -n3 | grep -q "enabled on this kernel" && echo -e "\nIt is compressed in a way that your kernel was not built for: $(sudo dmesg | tail -n3 | grep -o "algorithm .*")")"
+            #Fedora, Void and Artix have one more image in there
+            nested="$(ls "$rundir/lower"/LiveOS/{rootfs,ext3fs}.img 2>/dev/null | head -n1)"
+            if [ ! -z "$nested" ];then
+              sudo mkdir -p "$rundir/outer"
+              sudo umount "$rundir/lower"
+              sudo_mount -o ro,loop "$rundir/disc${squashfs#"$rundir/lower"}" "$rundir/outer"
+              sudo_mount -o ro,loop "$rundir/outer/LiveOS/$(basename "$nested")" "$rundir/lower" || error "Failed to open $(basename "$nested") on the disc"
+            fi
+            if [ "$(wc -l <<< "$layers_on_disc")" -gt 1 ];then
+              sudo umount "$rundir/lower"
+              while read -r layer ;do
+                sudo mkdir -p "$rundir/layers/$(basename "$layer")"
+                sudo_mount -o ro,loop "$rundir/disc${layer#"$rundir/lower"}" "$rundir/layers/$(basename "$layer")" || error "Failed to open $(basename "$layer") on the disc"
+                lowerdir+=":$rundir/layers/$(basename "$layer")"
+              done <<< "$layers_on_disc"
+              sudo_mount -t overlay -o "ro,lowerdir=${lowerdir#:}" overlay "$rundir/lower" || error "Failed to combine the files of the disc"
+            fi
+            root_partition="$partition"
+            break 2
+          fi
+        fi
+        sudo umount "$rundir/lower"
+      done
+    done
+    [ -z "$root_partition" ] && error "Found no Linux system on $original"
+  fi
+  #init is often a link that only works from the inside
+  [ -L "$rundir/lower/sbin/init" ] || [ -e "$rundir/lower/sbin/init" ] || error "Found no Linux system in $original"
+}
+
+guest_file() { #write the text from stdin to $rundir/$1. If that is a service, $2 can be the target that starts it
+  sudo mkdir -p "$(dirname "$rundir/$1")"
+  sudo tee "$rundir/$1" >/dev/null
+  [ -z "$2" ] && return
+  sudo mkdir -p "$rundir/units/$2.wants"
+  sudo ln -s "../$(basename "$1")" "$rundir/units/$2.wants/"
+}
+
+install_icon() { #the taskbar of the host finds the icon by the app_id of the window, which is vdesktop
+  local data="${XDG_DATA_HOME:-$HOME/.local/share}" entry
+  local theme="$data/icons/hicolor"
+  #the panel of raspberry pi os prefers a .desktop file with a similar name to an icon with the same name: org.telegram.desktop.desktop is close enough for it. An exact match wins
+  #newer versions only look for such a file
+  entry="[Desktop Entry]
+Type=Application
+Name=Vdesktop
+Comment=Boot any Linux image in a window, at native speed
+Exec=\"$DIRECTORY/vdesktop\"
+Icon=vdesktop
+StartupWMClass=vdesktop
+Terminal=false
+Categories=System;Emulator;"
+  if [ "$(cat "$data/applications/vdesktop.desktop" 2>/dev/null)" != "$entry" ];then
+    mkdir -p "$data/applications" && echo "$entry" > "$data/applications/vdesktop.desktop"
+  fi
+  
+  cmp -s "$DIRECTORY/icons/logo-128.png" "$theme/128x128/apps/vdesktop.png" && return
+  mkdir -p "$theme"/{64x64,128x128}/apps && cp "$DIRECTORY/icons/logo-64.png" "$theme/64x64/apps/vdesktop.png" && cp "$DIRECTORY/icons/logo-128.png" "$theme/128x128/apps/vdesktop.png" || return
+  #running programs look for new icons if the date of this folder changes. If there is a cache, they only trust that. Do not create one: it would hide icons that other programs add later
+  touch "$theme"
+  [ ! -f "$theme/icon-theme.cache" ] || gtk-update-icon-cache -qtf "$theme"
+}
+
+load_settings() { #what is set in the terminal wins. Those variables are exported, the settings are not
+  local overrides="$(export -p | sed -n 's/^declare -x \(VDESKTOP_\)/\1/p')"
+  source "$DIRECTORY/settings.env" || error "Failed to load the settings"
+  [ ! -f "$config/settings.env" ] || source "$config/settings.env" || error "Failed to load $config/settings.env"
+  eval "$overrides"
+}
+
+netboot_folder() { #output the folder for an image on the web. $1 is the link
+  echo "$VDESKTOP_NETBOOT_FOLDER/$(md5sum <<< "$1" | head -c 8)"
+}
+
+downloaded_image() { #output the file that belongs to the link $1, or nothing if it was never booted
+  local folder="$(netboot_folder "$1")" file
+  for file in "$folder"/*.netboot ;do
+    [ -f "$file" ] && echo "${file%.netboot}"
+  done
+}
+
+find_changes_dir() { #set changes_dir to the folder with the change lists of $1. It may not exist yet
+  local original="$(readlink -f "$1")" beside shared_changes="${VDESKTOP_CHANGES_FOLDER:-$HOME/.local/share/vdesktop}"
+  #change lists are kept next to the original, or next to a link to it
+  beside="$original"
+  [ -L "$1" ] && [ ! -d "$original.changes" ] && beside="$(realpath -ms "$1")"
+  changes_owner=
+  if [ -b "$original" ];then
+    #there is no place next to a drive, so use the id of its partition table
+    changes_dir="$shared_changes/$(lsblk -dno PTUUID "$original" | grep . || lsblk -dno UUID "$original" | grep . || basename "$original").changes"
+  elif [ -d "$beside.changes" ];then
+    changes_dir="$beside.changes"
+  elif [ ! -z "$VDESKTOP_CHANGES_FOLDER" ] || [ ! -w "$(dirname "$beside")" ] || [[ "$(stat -f -c %T "$(dirname "$beside")")" =~ ^(nfs|cifs|smb2?|fuseblk|msdos|exfat|isofs)$ ]] ;then
+    #the user wants all of them in one folder. Or the original is read-only, or on a filesystem that cannot hold a change list, like most network shares
+    changes_dir="$shared_changes/$(basename "$beside").changes"
+    #another image can have the same name, and a change list would break it. If that one is gone, the image was moved
+    changes_owner="$(cat "$changes_dir/.image" 2>/dev/null)"
+    [ -z "$changes_owner" ] || [ "$changes_owner" == "$beside" ] || [ ! -e "$changes_owner" ] || error "The change lists in $changes_dir belong to another image with the same name: $changes_owner\nPlease rename one of the two images."
+    changes_owner="$beside"
+  else
+    changes_dir="$beside.changes"
+  fi
+}
+
+guests_of() { #output the names of all running guests that use the image $1
+  local file
+  for file in "$XDG_RUNTIME_DIR"/vdesktop-*.state ;do
+    [ -f "$file" ] || continue
+    (source "$file"; [ "$original" == "$1" ] && kill -0 "$owner" 2>/dev/null) && basename "$file" .state | sed 's/^vdesktop-//'
+  done
+}
+
+remember_image() { #put $1 on top of the list of recently used images. $2 is its change list
+  mkdir -p "$config"
+  local others="$(forget_image "$1")"
+  printf '%s\n' "$2"$'\t'"$1" ${others:+"$others"} | head -n 50 > "$config/recent"
+  #if it was removed from the list before, it is wanted again
+  remove_line "$(hidden_name "$1")" "$config/hidden"
+}
+
+remove_line() { #remove the line $1 from the file $2
+  grep -qxF -- "$1" "$2" 2>/dev/null || return 0
+  local others="$(grep -vxF -- "$1" "$2")"
+  echo -n "${others:+$others$'\n'}" > "$2"
+}
+
+remember_options() { #how $image was booted. $1 is Desktop or Command line, $2 and $3 are TRUE or FALSE: forget all changes, and boot as installer. The change list is in the list of recently used images
+  local name="$(hidden_name "$image")" others
+  mkdir -p "$config"
+  others="$(name="$name" awk -F '\t' '$4 != ENVIRON["name"]' "$config/options" 2>/dev/null)"
+  printf '%s\n' "$1"$'\t'"$2"$'\t'"$3"$'\t'"$name" ${others:+"$others"} | head -n 200 > "$config/options"
+}
+
+hidden_name() { #output how the image $1 is called in the lists of hidden ones and of options
+  if [ -b "$1" ];then
+    #another drive can get the same /dev/sda later. Flashing this one changes its PTUUID, and then it is shown again
+    echo "drive $(lsblk -dno MODEL,SERIAL,SIZE,PTUUID "$1" | xargs)"
+  else
+    echo "$1"
+  fi
+}
+
+forget_image() { #output the list of recently used images without $1. Each line has the change list, a tab, and the image
+  image="$1" awk -F '\t' '$2 != ENVIRON["image"]' "$config/recent" 2>/dev/null
+}
+
+remove_changes_dir() { #if no change list is left
+  [ -z "$(ls "$changes_dir")" ] || return
+  rm -f "$changes_dir/.image"
+  rmdir "$changes_dir"
+}
+
+remember() { #write the variables in $@ to the state file. If vdesktop is killed, the next start needs them to clean up
+  declare -p "$@" >&$state_fd
+}
+
+state_users() { #output the process ids of vdesktop and its helpers. They all have the state file open, because background jobs inherit it
+  find /proc/[0-9]*/fd -lname "$state" 2>/dev/null | cut -d/ -f3 | sort -u
+}
+
+install_packages() { #ask to install the packages in $@
+  local answer
+  read -p "vdesktop needs these packages: $*. Install them now? [Y/n] " answer
+  [ "$answer" == n ] && return 1
+  sudo apt update
+  sudo apt install -y "$@"
+}
+
+add_library() { #compile $1.c for the processor of the guest, and put it into /run/vdesktop of the guest
+  local library="$HOME/.local/share/vdesktop/$1-$arch.so" gcc=gcc
+  if [ "$arch" == arm ] && [ "$(uname -m)" != arm ];then
+    #32-bit systems are old ones, which could not load what a compiler of today makes. Use their own compiler, if they have one
+    [ "$emulate" != yes ] && [ -e "$MOUNTPOINT/usr/bin/gcc" ] || return 1
+    local folder="$MOUNTPOINT/tmp/vdesktop-compile"
+    sudo mkdir -p "$folder"
+    sudo cp -r "$DIRECTORY/$1.c" /usr/include/drm "$folder/"
+    sudo mkdir "$folder/include"
+    sudo mv "$folder/drm" "$folder/include/"
+    sudo chroot "$MOUNTPOINT" /usr/bin/gcc -shared -fPIC -O2 -D_GNU_SOURCE -I/tmp/vdesktop-compile/include "${@:2}" -o /tmp/vdesktop-compile/library.so "/tmp/vdesktop-compile/$1.c" -ldl -lpthread && sudo mv "$folder/library.so" "$rundir/guest/$1.so"
+    local result=$?
+    sudo rm -rf "$folder"
+    return $result
+  elif [ "$arch" != "$(uname -m)" ];then
+    gcc="$arch-linux-gnu-gcc"
+    command -v "$gcc" >/dev/null || install_packages "gcc-${arch/_/-}-linux-gnu" "libc6-dev-$(sed 's/x86_64/amd64/ ; s/aarch64/arm64/' <<< "$arch")-cross" || return 1
+  fi
+  mkdir -p "${library%/*}"
+  #only if it changed. mv, because another guest may be using the old one
+  if [ "$library" -ot "$DIRECTORY/$1.c" ];then
+    "$gcc" -shared -fPIC -O2 -D_GNU_SOURCE "${@:2}" -o "$library.$$" "$DIRECTORY/$1.c" && mv "$library.$$" "$library" || return 1
+  fi
+  sudo cp "$library" "$rundir/guest/$1.so"
+}
+
+lacks_newer_arm() { #is this an arm64 processor that misses something that newer-arm.c can do?
+  local feature
+  [ "$(uname -m)" == aarch64 ] || return
+  for feature in atomics asimdrdm asimdhp asimddp dcpop aes pmull sha1 sha2 lrcpc ilrcpc flagm flagm2 jscvt sha3 paca ;do
+    grep -m1 '^Features' /proc/cpuinfo | grep -qw $feature || return 0
+  done
+  return 1
+}
+
+init_program() { #output the first program of the guest, without the folder that it is mounted to
+  local file target i
+  for file in /usr/lib/systemd/systemd /lib/systemd/systemd ;do
+    uses_systemd && [ -f "$MOUNTPOINT$file" ] && echo "$file" && return
+  done
+  #follow the links by hand: seen from here, those with a full path lead to the files of this computer
+  file=/sbin/init
+  for i in {1..10} ;do
+    [ -L "$MOUNTPOINT$file" ] || break
+    target="$(readlink "$MOUNTPOINT$file")"
+    [[ "$target" == /* ]] && file="$target" || file="$(dirname "$file")/$target"
+  done
+  echo "$file"
+}
+
+run_natively() { #try some programs that every guest needs. If one fails, output what happened
+  local command output code
+  for command in "/bin/true" "/bin/sh -c true" "$([ ! -e "$MOUNTPOINT/bin/bash" ] || echo "/bin/bash -c true")" "$(! uses_systemd || echo "$(init_program) --version")" ;do
+    [ ! -z "$command" ] || continue
+    output="$(sudo LC_ALL=C timeout 20 chroot "$MOUNTPOINT" $command 2>&1)"
+    code=$?
+    [ $code == 0 ] && continue
+    #above 128 the kernel ended it with a signal
+    [ $code -gt 128 ] && code="$code (signal $(kill -l $code))"
+    echo "$command failed with exit code $code${output:+: $output}"
+    return 1
+  done
+}
+
+explain_problem() { #output why the programs of the guest did not run, if that is possible to find out
+  if [ "$arch" == arm ] && ! setarch linux32 true 2>/dev/null ;then
+    echo "\nThis processor or kernel only supports 64-bit programs."
+  elif [ "$(getconf PAGESIZE)" != 4096 ];then
+    echo "\nThis kernel uses $(getconf PAGESIZE) byte pages, which not all programs can handle.$(kernel_hint)"
+  fi
+}
+
+kernel_hint() { #raspberry pi os also has a kernel with the usual page size
+  [ -f /boot/firmware/kernel8.img ] && echo " To avoid that, add kernel=kernel8.img to /boot/firmware/config.txt and reboot."
+}
+
+find_qemu() { #output the path of a qemu that runs programs for processor $1
+  #it has to be a static one, because the libraries that it needs do not exist in the guest. Version 7.2 of debian bookworm cannot start the services of trixie
+  local file
+  for file in "$VDESKTOP_QEMU_FOLDER/qemu-$1" "$(command -v "qemu-$1-static")" "$(command -v "qemu-$1")" ;do
+    [ -f "$file" ] && ldd "$file" 2>&1 | grep -q 'statically linked\|not a dynamic executable' || continue
+    [ "$("$file" --version | sed -n 's/^qemu-[^ ]* version \([0-9]*\).*/\1/p')" -ge 10 ] && readlink -f "$file" && return 0
+  done
+  return 1
+}
+
+download_qemu() { #get qemu from debian without installing it. The installed package would also run programs of this computer, instead of box64 for example
+  local folder package url=https://deb.debian.org/debian
+  folder="$(mktemp -d)" || return 1
+  package="$(wget -qO- "$url/dists/trixie/main/binary-$(dpkg --print-architecture)/Packages.xz" | xz -dc | awk -v RS= '/^Package: qemu-user\n/')"
+  wget -q --show-progress -O "$folder/qemu.deb" "$url/$(echo "$package" | sed -n 's/^Filename: //p')" \
+    && echo "$(echo "$package" | sed -n 's/^SHA256: //p')  $folder/qemu.deb" | sha256sum --quiet -c \
+    && dpkg-deb -x "$folder/qemu.deb" "$folder" \
+    && mkdir -p "$VDESKTOP_QEMU_FOLDER" \
+    && cp "$folder"/usr/bin/qemu-{x86_64,i386,aarch64,arm,riscv64} "$VDESKTOP_QEMU_FOLDER"
+  rm -rf "$folder"
+  find_qemu "$arch" >/dev/null
+}
+
+fex_wanted() { #on arm64 computers, FEX runs programs for PCs several times faster than qemu. It only knows that direction, and only works with 4K pages
+  [ "$VDESKTOP_EMULATOR" == qemu ] && return 1
+  #installers use chroot, and the files that FEX needs do not exist in there. qemu is one static file
+  [ "$(uname -m)" == aarch64 ] && [[ "$arch" == x86_64 || "$arch" == i386 ]] && [ "$(getconf PAGESIZE)" == 4096 ] && [ -z "$drive" ]
+}
+
+compile_fex_fix() { #into folder $1
+  gcc -shared -fPIC -O2 -o "$1/fex-fix.so.new" "$DIRECTORY/fex-fix.c" && mv "$1/fex-fix.so.new" "$1/fex-fix.so"
+}
+
+download_fex() { #get FEX from its ubuntu repository, and the libraries it needs from debian, without installing them. No guest for a PC has arm64 libraries, and those of this computer may be too old
+  local folder fex=https://ppa.launchpadcontent.net/fex-emu/fex/ubuntu debian=https://deb.debian.org/debian name url list package file version=8.0 to="$VDESKTOP_QEMU_FOLDER/fex"
+  #there is a faster variant for newer processors, like the raspberry pi 5
+  grep -m1 '^Features' /proc/cpuinfo | grep -w atomics | grep -w asimdrdm | grep -qw dcpop && version=8.2
+  folder="$(mktemp -d)" || return 1
+  for name in fex-emu-armv$version libc6 libgcc-s1 libstdc++6 ;do
+    if [[ "$name" == fex-* ]];then
+      url=$fex list=dists/noble/main/binary-arm64/Packages.xz
+    else
+      url=$debian list=dists/trixie/main/binary-arm64/Packages.xz
+    fi
+    package="$(wget -qO- "$url/$list" | xz -dc | awk -v RS= -v name="$name" '$1 == "Package:" && $2 == name')"
+    wget -q --show-progress -O "$folder/package.deb" "$url/$(echo "$package" | sed -n 's/^Filename: //p')" \
+      && echo "$(echo "$package" | sed -n 's/^SHA256: //p')  $folder/package.deb" | sha256sum --quiet -c \
+      && dpkg-deb -x "$folder/package.deb" "$folder" || { rm -rf "$folder"; return 1; }
+  done
+  
+  #let everything look in /run/vdesktop/femu, so that nothing has to be added to the guest. The new text always has the same length as the old one, and the end of "fex-emu" has to stay, because that is also a part of the code
+  mkdir -p "$to" && cp "$folder"/usr/bin/FEX{,Server} "$to" \
+    && LC_ALL=C sed -i 's+/usr/share/fex-emu+/run/vdesktop/femu+g ; s+/lib/ld-linux-aarch64\.so\.1+/run/vdesktop/femu/ld.so\x00\x00+g' "$to"/FEX{,Server} \
+    && for file in libc.so.6 libm.so.6 libgcc_s.so.1 libstdc++.so.6 ;do
+      cp -L "$folder/usr/lib/aarch64-linux-gnu/$file" "$to" || break
+    done \
+    && LC_ALL=C sed 's+\([^r]\)/lib/aarch64-linux-gnu/+\1/run/vdesktop/femu/////+g ; s+/etc/ld\.so\.preload+/run/vdesktop/load+g' "$folder/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" > "$to/ld.so" \
+    && compile_fex_fix "$to" \
+    && chmod +x "$to/ld.so" && [ -f "$to/libstdc++.so.6" ]
+  local code=$?
+  rm -rf "$folder"
+  return $code
+}
+
+emulation_prepare() { #get everything ready to run a guest for another type of processor with an emulator. Sets starter: what to run instead of systemd
+  local host="$rundir/guest/host" file name class machine qemu unit flags_binfmt chromium_flags folder
+  sudo mkdir -p "$host"
+  #bash and mount of this computer, with their libraries, to run start-emulated before anything of the guest can run
+  for file in "$(command -v bash)" "$(command -v mount)" $(ldd "$(command -v bash)" "$(command -v mount)" | grep -o '/[^ ]*\.so[^ ]*' | sort -u) ;do
+    sudo cp -L "$file" "$host"
+    [[ "$file" == */ld-* ]] && sudo mv "$host/$(basename "$file")" "$host/ld.so"
+  done
+  
+  #the rules for the kernel: which programs belong to which emulator. They are recognized by the first 20 bytes. Many systems can also have 32-bit programs
+  #flags: O gives the emulator the opened program, because systemd starts its services from a file that is closed by then. C makes sudo work. F opens the emulator right now, for good. P is for FEX
+  #the list of the host is of no use for this: box64 registers itself without O and C, and with them, sudo and systemd of the guest would work, but the settings of the host would change
+  #FEX expects these names, see fex-fix.c
+  for name in $(echo "$arch x86_64:i386 aarch64:arm" | tr ' ' '\n' | sed -n "s/^$arch\$/$arch/p ; s/^$arch://p") ;do
+    if [ "$emulator" == fex ];then
+      qemu=/run/vdesktop/femu/FEX flags_binfmt=POCF
+      rule_name="FEX-${name/i386/x86}"
+    else
+      qemu="$(find_qemu $name)" || continue
+      sudo cp "$qemu" "$host/qemu-$name"
+      #with TEST_EMULATE=yes, qemu itself would match its own rule. Set an unused byte in its header to make it different
+      [ "$name" == "$(uname -m)" ] && printf '\1' | sudo dd of="$host/qemu-$name" bs=1 seek=15 conv=notrunc status=none
+      qemu="/run/vdesktop/host/qemu-$name" flags_binfmt=OCF
+      rule_name="vdesktop-$name"
+    fi
+    case $name in
+      x86_64) class=2 machine=3e ;;
+      i386) class=1 machine=03 ;;
+      aarch64) class=2 machine=b7 ;;
+      arm) class=1 machine=28 ;;
+      riscv64) class=2 machine=f3 ;;
+    esac
+    echo ":$rule_name:M::\x7fELF\x0$class\x01\x01$(printf '\\x00%.0s' {1..9})\x02\x00\x$machine\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00$(printf '\\xff%.0s' {1..8})\xfe\xff\xff\xff:$qemu:$flags_binfmt"
+  done | guest_file guest/host/binfmt
+  starter=(/run/vdesktop/host/ld.so --library-path /run/vdesktop/host /run/vdesktop/host/bash /run/vdesktop/start-emulated)
+  #without this, bash looks for the user, and loads a library of the guest for that. This processor may not know its instructions
+  flags+=(--setenv=SHELL=/bin/sh)
+  #the bash of the host would complain about every library of the guest in this file. start-emulated uncovers it
+  if [ -s "$MOUNTPOINT/etc/ld.so.preload" ];then
+    guest_file guest/host/empty </dev/null
+    flags+=(--bind-ro="$rundir/guest/host/empty:/etc/ld.so.preload")
+  fi
+  
+  #if the guest does not own its network, network_start sets it up from outside
+  [ "$own_namespaces" == yes ] || for unit in NetworkManager.service systemd-networkd.service systemd-networkd.socket ;do
+    mask_unit $unit
+  done
+  
+  syscall_flags+=(--no-peergroups --no-memory-lock)
+  
+  #the sandbox of chromium does not start in an emulator, and in qemu its other processes do not either
+  [ "$emulator" == qemu ] && chromium_flags="--no-zygote --in-process-gpu --disable-gpu"
+  echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox '"$chromium_flags"'"' | guest_file chromium-flags
+  #the second folder is for older versions of raspberry pi os and ubuntu. Only add a file: if the folder was mounted, the guest could not update chromium
+  for folder in chromium.d chromium-browser/customizations ;do
+    [ -d "$MOUNTPOINT/etc/$folder" ] || continue
+    flags+=(--bind-ro="$rundir/chromium-flags:/etc/$folder/zz-vdesktop")
+    [ -s "$MOUNTPOINT/etc/$folder/zz-vdesktop" ] || empty_files+=("$MOUNTPOINT/etc/$folder/zz-vdesktop")
+  done
+  [ -z "${empty_files[*]}" ] || remember empty_files
+  
+  if [ "$emulator" == fex ];then
+    #one server for all users of the guest. FEX would start one for each, and that fails for those without a home folder. start-emulated starts it
+    sudo cp -r "$VDESKTOP_QEMU_FOLDER/fex" "$rundir/guest/femu"
+    echo /run/vdesktop/femu/fex-fix.so | guest_file guest/load
+    #NeedsSeccomp: let programs like Firefox and Tor lock themselves in a sandbox. systemd-executor does it in a way that FEX refuses, and then services do not start
+    echo '{"Config": {"ServerSocketPath": "/run/vdesktop/femu/socket", "NeedsSeccomp": "1"}}' | guest_file guest/femu/Config.json
+    echo '{"Config": {"NeedsSeccomp": "0"}}' | guest_file guest/femu/AppConfig/systemd-executor.json
+    #FEX has to write the programs that it translates
+    for file in units units-user ;do
+      printf '[Service]\nMemoryDenyWriteExecute=no\n' | guest_file $file/service.d/90-vdesktop.conf
+    done
+    #systemd itself runs with qemu, see guest/register-systemd. Xwayland too: in FEX it crashes when a program asks for opengl
+    #the kernel recognizes them by the first 64 bytes. The rule that was added last wins
+    sudo cp "$(find_qemu $arch)" "$host/qemu-$arch"
+    for file in systemd/systemd ../bin/Xwayland ;do
+      [ -f "$MOUNTPOINT/usr/lib/$file" ] || continue
+      echo ":vdesktop-${file##*/}:M::$(sudo od -An -v -tx1 -N64 "$MOUNTPOINT/usr/lib/$file" | tr -d '\n' | sed 's/ /\\x/g')::/run/vdesktop/host/qemu-$arch:OCF" | sudo tee -a "$host/binfmt" >/dev/null
+    done
+    echo "[Path]
+PathChanged=/usr/lib/systemd/systemd" | guest_file units/vdesktop-systemd.path paths.target
+    echo "[Service]
+Type=oneshot
+ExecStart=/run/vdesktop/register-systemd $arch" | guest_file units/vdesktop-systemd.service
+    return 0
+  fi
+  
+  #qemu does not know how to do what these settings ask for, and then the service does not start
+  for file in units units-user ;do
+    echo "[Service]
+$(printf '%s=\n' ImportCredential LoadCredential LoadCredentialEncrypted SetCredential SetCredentialEncrypted ReadWritePaths ReadOnlyPaths InaccessiblePaths ExecPaths NoExecPaths BindPaths BindReadOnlyPaths TemporaryFileSystem SystemCallFilter)
+$(printf '%s=no\n' PrivateTmp PrivateDevices PrivateMounts PrivateNetwork PrivateUsers PrivateIPC ProtectSystem ProtectHome ProtectKernelTunables ProtectKernelModules ProtectKernelLogs ProtectControlGroups ProtectHostname ProtectClock RestrictNamespaces MountAPIVFS)
+ProtectProc=default
+ProcSubset=all" | guest_file $file/service.d/90-vdesktop.conf
+  done
+  
+  #programs look here to find out what the processor can do. qemu only makes its own version for arm
+  if [ "$arch" == x86_64 ];then
+    for ((i=0; i<$(nproc); i++)) ;do
+      echo -e "processor\t: $i\nvendor_id\t: AuthenticAMD\nmodel name\t: QEMU Virtual CPU\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 syscall nx lm pni ssse3 cx16 sse4_1 sse4_2 popcnt\n"
+    done | guest_file guest/cpuinfo
+  fi
+}
+
+nvidia_prepare() { #let the guest use the driver from NVIDIA. It only works with files that belong to exactly its version, so lend it those of this computer
+  local folder="$rundir/guest/nvidia" file
+  [ "$emulate" != yes ] && [ "$arch" == "$(uname -m)" ] || { no_gpu_reason="only guests for $(uname -m) can use the NVIDIA driver"; return 1; }
+  #without this option, the driver cannot store pictures in a way that wayland understands
+  [ "$(sudo cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null)" == Y ] || { no_gpu_reason="the NVIDIA driver needs the option modeset=1. To set it: echo 'options nvidia-drm modeset=1' | sudo tee /etc/modprobe.d/nvidia-modeset.conf && sudo update-initramfs -u && sudo reboot"; return 1; }
+  sudo mkdir -p "$folder"/{gbm,egl_vendor.d,egl_external_platform.d}
+  for file in $(PATH="$PATH:/usr/sbin" ldconfig -p | awk -v arch="$(uname -m | tr _ -)" '$1 ~ "^lib(EGL|GLX|GLESv1_CM|GLESv2)_nvidia|^libnvidia-(allocator|egl|gl|gpucomp|tls)" && $2 ~ arch {print $NF}') ;do
+    sudo touch "$folder/${file##*/}"
+    sudo_mount --bind "$file" "$folder/${file##*/}" && sudo_mount -o remount,bind,ro "$folder/${file##*/}"
+  done
+  sudo ln -s ../libnvidia-allocator.so.1 "$folder/gbm/nvidia-drm_gbm.so"
+  sudo cp /usr/share/glvnd/egl_vendor.d/*nvidia*.json "$folder/egl_vendor.d"
+  sudo cp /usr/share/egl/egl_external_platform.d/*nvidia*.json "$folder/egl_external_platform.d"
+  sudo cp "$(ls {/usr/share,/etc}/vulkan/icd.d/nvidia_icd*.json 2>/dev/null | head -n1)" "$folder/vulkan.json"
+  [ -e "$folder/libEGL_nvidia.so.0" ] && [ -e "$folder/libnvidia-allocator.so.1" ] || { no_gpu_reason="some files of the NVIDIA driver were not found"; return 1; }
+  
+  #where to find them, for the desktop (see guest/session-wrapper) and for services
+  echo "LD_LIBRARY_PATH=/run/vdesktop/nvidia
+GBM_BACKENDS_PATH=/run/vdesktop/nvidia/gbm
+__EGL_VENDOR_LIBRARY_DIRS=/run/vdesktop/nvidia/egl_vendor.d:/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d
+__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS=/run/vdesktop/nvidia/egl_external_platform.d
+VK_ADD_DRIVER_FILES=/run/vdesktop/nvidia/vulkan.json" | guest_file guest/nvidia/environment
+  echo "[Manager]
+DefaultEnvironment=$(paste -sd ' ' "$folder/environment")" | guest_file nvidia.conf
+  flags+=(--bind-ro="$rundir/nvidia.conf:/run/systemd/system.conf.d/vdesktop-nvidia.conf" --bind-ro="$rundir/nvidia.conf:/run/systemd/user.conf.d/vdesktop-nvidia.conf")
+  for file in /dev/nvidia{0,ctl,-modeset,-uvm} ;do
+    [ -e "$file" ] && flags+=(--bind="$file" --property="DeviceAllow=$file rw")
+  done
+}
+
+power_off() { #shut down the guest
+  local leader="$(machinectl show "$VDESKTOP_MACHINE_NAME" -p Leader --value 2>/dev/null)"
+  #machinectl sends a signal that does not arrive in qemu, and that only systemd understands
+  if [ -f "$rundir/guest/plain-init" ];then
+    sudo timeout 30 nsenter -t "$leader" -a /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; poweroff'
+  elif [ "$emulate" == yes ];then
+    sudo timeout 30 nsenter -t "$leader" -a systemctl poweroff
+  else
+    sudo machinectl poweroff "$VDESKTOP_MACHINE_NAME"
+  fi
+}
+
+drive_links() { #installers find partitions by their id. udev knows the ids, but it only runs on the host, so copy what it knows about the virtual drive. Runs in the background
+  local file link number leader state old_state folder="$rundir/guest/udev"
+  while sleep 0.5 ;do
+    #the rest starts many programs, so only do that if something changed
+    state="$(grep -s '' /run/udev/data/b43:*)"
+    [ "$state" == "$old_state" ] && continue
+    rm -rf "$folder/new"
+    mkdir -p "$folder/new"/{data,disk}
+    for file in /sys/class/block/"${nbd#/dev/}"{,p*}/dev ;do
+      number="$(cat "$file" 2>/dev/null)" && cp "/run/udev/data/b$number" "$folder/new/data/" 2>/dev/null || continue
+      #for example: S:disk/by-uuid/5f2a-01
+      for link in $(sed -n 's+^S:disk/++p' "$folder/new/data/b$number") ;do
+        mkdir -p "$folder/new/disk/${link%/*}"
+        ln -s "/dev/$(basename "$(dirname "$file")")" "$folder/new/disk/$link"
+      done
+    done
+    diff -r --no-dereference "$folder/new" "$folder/old" >/dev/null 2>&1 && old_state="$state" && continue
+    leader="$(machinectl show "$VDESKTOP_MACHINE_NAME" -p Leader --value 2>/dev/null)"
+    [ -z "$leader" ] && continue
+    #real folders in /dev, because installers also show /dev to the new system
+    sudo nsenter -t "$leader" -a sh -c '[ -e /run/udev/data ] && rm -rf /dev/disk /run/udev/data/* && cp -rP /run/vdesktop/udev/new/disk /dev/ && cp /run/vdesktop/udev/new/data/* /run/udev/data/' 2>/dev/null || continue
+    rm -rf "$folder/old"
+    mv "$folder/new" "$folder/old"
+    old_state="$state"
+  done
+}
+
+drive_start() { #make the file $drive appear as a hard drive in the guest. Loop devices will not do: installers ignore them
+  local minor number drives alias
+  [ -e "$drive" ] || truncate -s "$VDESKTOP_DRIVE_SIZE" "$drive" || error "Failed to create $drive"
+  #the guest sees where its shared folders come from, and an installer unmounts everything that seems to be on its drive
+  [ ! -z "$VDESKTOP_DRIVE_NAME" ] && [ -e "/dev/$VDESKTOP_DRIVE_NAME" ] && error "VDESKTOP_DRIVE_NAME=$VDESKTOP_DRIVE_NAME is the name of a real drive of this computer. Choose another one, like nvme9n1"
+  nbd_connect "$drive" --format=raw --discard=unmap
+  nbd="$connected"
+  remember nbd
+  
+  #the guest may use this drive and its partitions, but none of the real drives
+  local devices=() device name
+  minor="$(cut -d: -f2 "/sys/block/${nbd#/dev/}/dev")"
+  for number in {0..15} ;do
+    name="${nbd#/dev/}$([ $number == 0 ] || echo "p$number")"
+    devices+=("$name 43:$((minor+number))")
+    #most partitions do not exist yet
+    sudo ln -s "../../devices/virtual/block/${nbd#/dev/}$([ $number == 0 ] || echo "/$name")" "$rundir/class-block/$name"
+    if [ ! -z "$VDESKTOP_DRIVE_NAME" ];then
+      #a second name for the same device. Partitions are called sda1, but nvme0n1p1
+      alias="$VDESKTOP_DRIVE_NAME$([ $number == 0 ] || echo "$([[ "$VDESKTOP_DRIVE_NAME" == *[0-9] ]] && echo p)$number")"
+      devices+=("$alias 43:$((minor+number))")
+      sudo ln -s "$name" "$rundir/class-block/$alias"
+    fi
+  done
+  #lsblk needs the real name even if it is asked about the other one. So an installer that accepts both shows the drive twice
+  for name in "${nbd#/dev/}" $VDESKTOP_DRIVE_NAME ;do
+    sudo ln -s "../devices/virtual/block/${nbd#/dev/}" "$rundir/block/$name"
+  done
+  #installers mount the compressed system of the disc with a loop device. Give the guest a few of its own
+  for number in {1..3} ;do
+    loop_devices+=("$(sudo python3 -c 'import fcntl, sys; print(fcntl.ioctl(open("/dev/loop-control"), 0x4C80, int(sys.argv[1])))' $((${nbd#/dev/nbd}*10+200+number)))") || error "Failed to create a loop device for the guest"
+    remember loop_devices
+    devices+=("loop${loop_devices[-1]} 7:${loop_devices[-1]}")
+    sudo ln -s "../devices/virtual/block/loop${loop_devices[-1]}" "$rundir/block/"
+    sudo ln -s "../../devices/virtual/block/loop${loop_devices[-1]}" "$rundir/class-block/"
+  done
+  sudo mkdir -p "$rundir/guest/drive"
+  for device in "${devices[@]}" ;do
+    name="${device% *}"
+    device="${device#* }"
+    sudo mknod -m 660 "$rundir/guest/drive/$name" b ${device/:/ }
+    flags+=(--property="DeviceAllow=/dev/block/$device rwm")
+    drives+=",$device"
+  done
+  #the installer creates files for all kinds of devices on the new system. m means that it may create them, but not open them
+  flags+=(--property="DeviceAllow=char-* m" --property="DeviceAllow=block-* m")
+  sudo mknod -m 660 "$rundir/guest/drive/loop-control" c 10 237
+  flags+=(--property="DeviceAllow=/dev/loop-control rwm")
+  syscall_flags+=(--drives "${drives#,}")
+  sudo mkdir "$rundir/guest/udev"
+  sudo chown "$USER:" "$rundir/guest/udev"
+  drive_links </dev/null &
+  echo "[Unit]
+DefaultDependencies=no
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/run/vdesktop/drive-prepare" | guest_file units/vdesktop-drive.service sysinit.target
+  #a restart would only start the installation disc again. Turn off instead, as if somebody took out the disc
+  echo "[Unit]
+SuccessAction=poweroff-force" | guest_file units/systemd-reboot.service.d/vdesktop.conf
+}
+
+namespaces_start() { #make the user namespace and network of the guest before systemd-nspawn starts. Sets namespaces_pid: a program that keeps them open
+  #systemd-nspawn can make a user namespace too, but then everything that it mounts and the network belong to the host. A VPN, a firewall and some services do not work like that
+  #systemd-nspawn removes nosuid and nodev from a folder in /run, which only the host may do, so do that first. The rest of the computer does not see this
+  sudo unshare --mount --propagation slave bash -c 'echo $$ > "$0"
+    mkdir -p /run/systemd/nspawn && { mount --bind /run/systemd/nspawn /run/systemd/nspawn && mount -o remount,bind,suid,dev,exec /run/systemd/nspawn; } 2> >(cat >&2) &&
+    exec unshare --user --net --mount --propagation slave sleep infinity' "$rundir/namespaces" &
+  local i
+  for i in {1..100} ;do
+    namespaces_pid="$(cat "$rundir/namespaces" 2>/dev/null)"
+    [ ! -z "$namespaces_pid" ] && [ "$(sudo cat "/proc/$namespaces_pid/comm" 2>/dev/null)" == sleep ] && break
+    sleep 0.05
+  done
+  [ $i == 100 ] && error "Failed to create a user namespace for the guest"
+  remember namespaces_pid
+  #every user has the same number inside and outside
+  echo "0 0 4294967295" | sudo tee "/proc/$namespaces_pid/uid_map" "/proc/$namespaces_pid/gid_map" >/dev/null || error "Failed to set up the user namespace of the guest"
+  #/sys of a network can be written to if it was like that when it was mounted first, and systemd-nspawn mounts it read-only. Guests still get it read-only, except for their network cards. (see guest/start-emulated)
+  sudo mkdir "$rundir/sys" && sudo nsenter -t "$namespaces_pid" --user --net --mount mount -t sysfs sysfs "$rundir/sys" 2> >(cat >&2)
+  #a guest may only get /proc while it can see another complete one. Newer versions of systemd-nspawn (257, not 252) remove the one of the host before that. Give it one that belongs to no running program, and guest/start-emulated removes it
+  sudo mkdir "$rundir/proc" && sudo nsenter -t "$namespaces_pid" --user --net --mount unshare --pid --fork mount -t proc proc "$rundir/proc" 2> >(cat >&2)
+  flags+=(--bind="$rundir/proc:/run/vdesktop-proc")
+}
+
+has_networkmanager() { #is NetworkManager in charge of the network of this guest? It is, if it starts at boot, or if nothing else does: then the system starts it later. (Tails waits for the user)
+  ls "$MOUNTPOINT"/etc/systemd/system/*.wants/NetworkManager.service &>/dev/null && return
+  [ -f "$MOUNTPOINT/usr/lib/systemd/system/NetworkManager.service" ] || return
+  ! ls "$MOUNTPOINT"/etc/systemd/system/*.wants/{systemd-networkd,networking,dhcpcd,connman,wicked}.service 2>/dev/null | grep -q .
+}
+
+fixed_network() { #images of virtual machines often have a fixed address, and expect a certain router. Output: address, router and range, like 10.0.2.15/24 10.0.2.2/24 10.0.2.0/24
+  cat "$MOUNTPOINT"/etc/network/interfaces "$MOUNTPOINT"/etc/network/interfaces.d/* 2>/dev/null | python3 -I -c '
+import ipaddress, re, sys
+found = re.search(r"^\s*iface\s+eth0\s+inet\s+static\b(.*?)(?=^\s*(?:iface|auto|allow-|mapping|source)|\Z)", sys.stdin.read(), re.M | re.S)
+values = dict(re.findall(r"^\s*(address|netmask|gateway)\s+(\S+)", found[1], re.M)) if found else {}
+if {"address", "gateway"} <= values.keys():
+    mask = "" if "/" in values["address"] else "/" + values.get("netmask", "24")
+    own = ipaddress.ip_interface(values["address"] + mask)
+    print(own, values["gateway"] + "/" + str(own.network.prefixlen), own.network)' 2>/dev/null
+}
+
+network_neighbor() { #connect this guest to the running guest that has the address $router, instead of to the internet
+  sudo ip -n "$rundir_name" link set lo up
+  if [ "$user_namespace" == yes ] && [ "$own_namespaces" != yes ];then
+    sudo ip -n "$rundir_name" addr add "$address" dev eth0
+    sudo ip -n "$rundir_name" link set eth0 up
+    sudo ip -n "$rundir_name" route add default via "${router%/*}"
+  fi
+  echo "nameserver ${router%/*}" | guest_file resolv.conf
+  sudo "$DIRECTORY/port-forward" "/run/netns/$rundir_name" "$rundir/guest/ports" </dev/null &>"$rundir/log/port-forward.log" &
+  
+  local neighbor card
+  for neighbor in $(sudo ip netns list | grep -o '^vdesktop-[^ ]*') ;do
+    card="$(sudo ip -n "$neighbor" -o -4 addr show type bridge 2>/dev/null | grep -F " inet ${router%/*}/" | awk '{print $2}')"
+    [ -z "$card" ] && continue
+    sudo ip link set "$cable" netns "$neighbor" && sudo ip -n "$neighbor" link set "$cable" master "$card" up || error "Failed to connect this guest to ${neighbor#vdesktop-}"
+    status "The network of this guest goes through the guest ${neighbor#vdesktop-}, which has the address ${router%/*}"
+    return
+  done
+  warning "This system expects its router at ${router%/*}, and no running guest has that address. So it has no network. Start the other system first"
+}
+
+network_start() { #give the guest a network of its own that reaches the internet through this computer
+  #a virtual cable with one end here and one end in the guest. Interface names have at most 15 characters, which is too short for the name of the guest
+  cable="vd-$name_checksum"
+  remember cable
+  if [ ! -z "$namespaces_pid" ];then
+    sudo ip netns attach "$rundir_name" "$namespaces_pid"
+  else
+    sudo ip netns add "$rundir_name"
+  fi || error "Failed to create a network for the guest"
+  sudo ip link add "$cable" type veth peer name eth0 netns "$rundir_name" || error "Failed to create a network cable for the guest"
+  #some images for virtual machines expect more network cards, and their services fail without them. Each one is a network switch, for guests that use this one as their router. The kernel only calls it connected if something is plugged in
+  local name
+  for name in $(sed -n 's/^ *iface  *\(eth[1-9]\) .*/\1/p' "$MOUNTPOINT"/etc/network/interfaces "$MOUNTPOINT"/etc/network/interfaces.d/* 2>/dev/null | sort -u) ;do
+    sudo ip -n "$rundir_name" link add "$name" type bridge && sudo ip -n "$rundir_name" link add "${name}-plug" type dummy && sudo ip -n "$rundir_name" link set "${name}-plug" master "$name" up || warning "Failed to make the network card $name"
+  done
+  
+  #first address range that is not in use
+  local tries=0
+  #the second check is for a company network or VPN that uses all of 10.x.x.x: do not cover the part with its router and name servers
+  while ip route show table all | grep -q "10\.93\.$number\." || grep -qs "^nameserver 10\.93\.$number\." /etc/resolv.conf /run/systemd/resolve/resolv.conf ;do
+    number=$((number%254+1))
+    tries=$((tries+1))
+    [ $tries == 254 ] && error "All networks from 10.93.1.0 to 10.93.254.0 are in use"
+  done
+  local address="10.93.$number.2/24" router="10.93.$number.1/24" fixed
+  range="10.93.$number.0/24" #network_stop needs it too
+  fixed="$(fixed_network)"
+  if [ ! -z "$fixed" ] && ! ip route show table all | grep -q "^\(local \)\?${fixed##* }" ;then
+    read -r address router range <<< "$fixed"
+  else
+    fixed=
+  fi
+  #10.0.2.2 is this computer in most programs for virtual machines. Any other router is a part of the setup: Whonix-Workstation sends everything to Whonix-Gateway, and would not be anonymous without it. So never replace it
+  if [ ! -z "$fixed" ] && [ "${router%/*}" != 10.0.2.2 ];then
+    network_neighbor
+    return
+  fi
+  sudo ip addr add "$router" dev "$cable"
+  sudo ip link set "$cable" up
+  sudo ip -n "$rundir_name" link set lo up
+  #a real computer loads these when the old kind of iptables needs them. Programs in FEX cannot ask for them
+  [[ "$(readlink "$MOUNTPOINT/etc/alternatives/iptables")" == *legacy ]] && sudo modprobe -aq iptable_filter iptable_nat iptable_mangle iptable_raw ip6table_filter ip6table_nat ip6table_mangle ip6table_raw xt_nat xt_MASQUERADE
+  #let normal users ping. systemd sets this at every boot, but it may not do that from inside the guest
+  sudo nsenter --net="/run/netns/$rundir_name" sysctl -qw net.ipv4.ping_group_range="0 2147483647"
+  #qemu does not know the kind of socket that NetworkManager needs to start
+  if ( [ "$user_namespace" != yes ] || [ "$own_namespaces" == yes ] ) && [ "$emulator" != qemu ] && has_networkmanager && ! grep -qs '^ *iface eth0' "$MOUNTPOINT"/etc/network/interfaces "$MOUNTPOINT"/etc/network/interfaces.d/* ;then
+    #if somebody else sets up the network, NetworkManager tells all programs that they are offline. So give it a connection to set up by itself
+    echo "[connection]
+id=vdesktop
+type=ethernet
+interface-name=eth0
+autoconnect-priority=999
+[ipv4]
+method=manual
+address1=$address,${router%/*}
+[ipv6]
+method=link-local" | guest_file connections/vdesktop.nmconnection
+    sudo chmod 600 "$rundir/connections/vdesktop.nmconnection"
+    flags+=(--bind="$rundir/connections:/run/NetworkManager/system-connections")
+    #NetworkManager has a udev rule to keep its hands off the virtual cables of other programs, like docker, but it does not ask udev if /sys is read-only
+    echo "[device-vdesktop]
+match-device=driver:veth;except:interface-name:eth*
+managed=0" | guest_file networkmanager.conf
+    flags+=(--bind-ro="$rundir/networkmanager.conf:/run/NetworkManager/conf.d/vdesktop.conf")
+    #systems that are made for docker have such a rule themselves, and that one is stronger
+    while read -r file ;do
+      [ -z "$file" ] && continue
+      sed '/^ *unmanaged-devices=/s/$/;except:interface-name:eth0/' "$file" | guest_file "networkmanager/$(basename "$file")"
+      flags+=(--bind-ro="$rundir/networkmanager/$(basename "$file"):${file#"$MOUNTPOINT"}")
+    done <<< "$(grep -lsE '^ *unmanaged-devices=.*driver:veth' "$MOUNTPOINT"/etc/NetworkManager/{NetworkManager.conf,conf.d/*.conf})"
+  elif [ -z "$fixed" ] || ( [ "$user_namespace" == yes ] && [ "$own_namespaces" != yes ] ) ;then
+    sudo ip -n "$rundir_name" addr add "$address" dev eth0
+    sudo ip -n "$rundir_name" link set eth0 up
+    sudo ip -n "$rundir_name" route add default via "${router%/*}"
+    #with its own user namespace, the guest has no say over this network: allow ping and ports below 1024 from here
+    [ "$user_namespace" == yes ] && [ "$own_namespaces" != yes ] && sudo nsenter --net="/run/netns/$rundir_name" sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+  fi
+  
+  #let the guest out, and nobody else in
+  sudo nft -f - <<< "table ip $rundir_name {
+    chain nat { type nat hook postrouting priority srcnat; ip saddr $range oifname != $cable masquerade; }
+    chain forward { type filter hook forward priority filter; oifname $cable ct state new drop; }
+  }" || error "Failed to connect the guest to the internet"
+  #some routers and VPNs choose the route by the sender. Without this, answers from their network would never reach the guest
+  sudo ip rule add to "$range" lookup main priority 900
+  old_ip_forward="$(cat /proc/sys/net/ipv4/ip_forward)"
+  remember range old_ip_forward
+  echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward >/dev/null
+  #docker blocks everything that it does not know
+  if sudo iptables -S FORWARD 2>/dev/null | grep -qx -- '-P FORWARD DROP' ;then
+    sudo iptables -I FORWARD -i "$cable" -j ACCEPT
+    sudo iptables -I FORWARD -o "$cable" -j ACCEPT
+  fi
+  
+  #name servers of the host, except ones that only work on the host itself
+  cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | grep '^nameserver [0-9.]*$' | grep -v ' 127\.' | sort -u | guest_file resolv.conf
+  [ -s "$rundir/resolv.conf" ] || echo "nameserver 1.1.1.1" | guest_file resolv.conf
+  
+  #it also gives this address to guests that ask for one by themselves. (dhcpcd in Devuan would delete the one from above)
+  sudo "$DIRECTORY/port-forward" "/run/netns/$rundir_name" "$rundir/guest/ports" "$cable" "$address" "${router%/*}" $(awk '{print $2}' "$rundir/resolv.conf") </dev/null &>"$rundir/log/port-forward.log" &
+}
+
+network_stop() { #undo network_start
+  [ -z "$cable" ] && return
+  sudo iptables -D FORWARD -i "$cable" -j ACCEPT 2>/dev/null
+  sudo iptables -D FORWARD -o "$cable" -j ACCEPT 2>/dev/null
+  sudo nft delete table ip "$rundir_name" 2>/dev/null
+  sudo ip rule del to "$range" lookup main priority 900 2>/dev/null
+  sudo ip link delete "$cable" 2>/dev/null
+  sudo ip netns delete "$rundir_name" 2>/dev/null
+  #another guest may still need it
+  [ "$old_ip_forward" == 0 ] && ! ls -d /run/vdesktop-*/guest 2>/dev/null | grep -qv "^$rundir/" && echo 0 | sudo tee /proc/sys/net/ipv4/ip_forward >/dev/null
+}
+
+guest_wayland() { #output the wayland socket of the user that is logged in to the guest
+  #look up the process every time, because it changes when the guest reboots
+  sudo find "/proc/$(machinectl show "$VDESKTOP_MACHINE_NAME" -p Leader --value 2>/dev/null)/root/run/user" -maxdepth 2 -name 'wayland-?' -type s -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR == 1 {print $2}' #the newest, because users that logged out can leave an old one
+}
+
+lock_changes() { #stop other guests from using the same change list until vdesktop exits, because two at once would destroy it. $1 can be --shared if this one only reads it
+  exec {lock}<"$changes"
+  flock -n $1 $lock || error "Change list '$VDESKTOP_CHANGES' is in use by another guest. Shut that one down first, or use another change list with VDESKTOP_CHANGES=<name>"
+}
+
+mask_unit() { #stop the guest from starting service $1, without touching its disk
+  local name
+  #services can have more names, which are links in /etc. (dbus-org.bluez.service is bluetooth.service)
+  for name in "$1" $(find "$MOUNTPOINT/etc/systemd/system" -maxdepth 1 -type l -lname "*/$1" -printf '%f ' 2>/dev/null) ;do
+    sudo ln -sf /dev/null "$rundir/units-control/$name"
+  done
+}
+
+clipboard_watch() { #start clipboardsync for whichever screen the desktop of the guest is using. Runs in the background
+  local guest_display
+  while true;do
+    if [ -S "/tmp/.X11-unix/X$X_DISPLAY" ];then
+      guest_display=":$X_DISPLAY"
+    else
+      #a new session makes a new one, and then clipboardsync exits
+      guest_display="$(guest_wayland)"
+    fi
+    if [ ! -z "$guest_display" ];then
+      sudo --preserve-env=XDG_RUNTIME_DIR,XAUTHORITY "$DIRECTORY/clipboardsync" "${host_wayland:-$DISPLAY}" "$guest_display"
+    fi
+    sleep 2
+  done
+}
+
+frame_start() { #open the window of a guest on an X server, and set frame to its number and frame_pid. It is not visible before something is in it. $1: socket for a guest that opens windows on an X server
+  "$DIRECTORY/window-frame" "$VDESKTOP_MACHINE_NAME" "$rundir/guest/window-closed" "$VDESKTOP_SCREEN_SIZE" "$@" &>"$rundir/log/window-frame.log" &
+  frame_pid=$!
+  local i
+  for i in {1..50} ;do
+    frame="$(sed -n 's/^window //p' "$rundir/log/window-frame.log")"
+    [ -z "$frame" ] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+mount_layers() { #combine $layers with the change list
+  #without redirect_dir=off, renamed folders would be stored in a way that burn cannot read
+  sudo_mount -t overlay overlay -o "lowerdir=$layers,upperdir=$changes/upper,workdir=$changes/work,redirect_dir=off,metacopy=off,index=off" "$MOUNTPOINT"
+}
+
+x_bind() { #put the socket of X server $1 into the guest, as number $2
+  if [ "$user_namespace" == yes ];then
+    sudo "$DIRECTORY/mount-into-guest" "$(machinectl show "$VDESKTOP_MACHINE_NAME" -p Leader --value)" "/tmp/.X11-unix/X$1" "/tmp/.X11-unix/X$2"
+  else
+    sudo machinectl bind --mkdir "$VDESKTOP_MACHINE_NAME" "/tmp/.X11-unix/X$1" "/tmp/.X11-unix/X$2"
+  fi
+}
+
+window_watch() { #open a Xephyr window when the guest starts an X11 desktop, power off the guest when its window is closed. Runs in the background
+  #do not add -glamor: with it, Xephyr crashes when the window of an Xfce desktop is resized. OpenGL uses the CPU either way
+  local xephyr_pid lock_pid lock_display xephyr_flags=(-ac -br -noreset -no-host-grab -dpi 96 -nolisten local -resizeable)
+  trap 'kill $xephyr_pid $lock_pid $frame_pid 2>/dev/null' EXIT
+  trap exit SIGTERM
+  while true;do
+    #session-wrapper writes to window-closed if the window was opened by the guest itself
+    if [ "$(cat "$rundir/guest/window-closed")" == crashed ];then
+      warning "\nThe desktop of the guest stopped right after it was started. You can look for the reason here with: sudo journalctl -b\nTo shut down, run: sudo poweroff"
+      echo -n > "$rundir/guest/window-closed"
+    fi
+    if [ -s "$rundir/guest/window-closed" ] || ( [ ! -z "$xephyr_pid" ] && ! kill -0 $xephyr_pid 2>/dev/null ) ;then
+      power_off
+      return
+    elif [ -f "$rundir/guest/xserver-stopped" ];then
+      #the user logged out. HUP tells an X server to end all programs and start over, and Xephyr keeps its window
+      [ -z "$xephyr_pid" ] || kill -HUP $xephyr_pid
+      sudo rm -f "$rundir/guest/xserver-stopped"
+    elif [ -f "$rundir/guest/lockscreen-stopped" ];then
+      kill $lock_pid 2>/dev/null
+      lock_pid=''
+      sudo rm -f "$rundir/guest/lockscreen-stopped"
+    elif [ -f "$rundir/guest/lockscreen-wanted" ];then
+      #the user locked the screen, or wants to log in as somebody else. A real computer shows that on another virtual terminal. Here, another Xephyr covers the first one, in the same window
+      lock_display=$((X_DISPLAY+1))
+      while [ -e "/tmp/.X11-unix/X$lock_display" ];do
+        lock_display=$((lock_display+1))
+      done
+      Xephyr ":$lock_display" "${xephyr_flags[@]}" -parent "$frame" &>"$rundir/log/xephyr-lock.log" &
+      lock_pid=$!
+      while [ ! -S "/tmp/.X11-unix/X$lock_display" ] && kill -0 $lock_pid 2>/dev/null ;do
+        sleep 0.1
+      done
+      x_bind $lock_display "$(cat "$rundir/guest/lockscreen-wanted")"
+      sudo rm -f "$rundir/guest/lockscreen-wanted"
+    elif [ -f "$rundir/guest/xserver-wanted" ];then
+      #still there if the guest was reset while it was locked
+      [ -z "$lock_pid" ] || kill $lock_pid 2>/dev/null
+      lock_pid=''
+      if [ -z "$xephyr_pid" ];then
+        #opengl in a container cannot share its memory with this X server, and then gnome and mutter stay black. Without the extension it sends its pictures the normal way
+        [ -f "$rundir/guest/xserver-noshm" ] && xephyr_flags+=(-extension MIT-SHM)
+        [ ! -z "$frame" ] || frame_start || { warning "Failed to open a window:\n$(cat "$rundir/log/window-frame.log")"; return; }
+        [ -s "$rundir/guest/xserver-noshm" ] && mode="Wayland in Xephyr" || mode=X11
+        xprop -id "$frame" -f WM_NAME 8s -set WM_NAME "$VDESKTOP_MACHINE_NAME ($mode)"
+        Xephyr ":$X_DISPLAY" "${xephyr_flags[@]}" -parent "$frame" &>"$rundir/log/xephyr.log" &
+        xephyr_pid=$!
+        while [ ! -S "/tmp/.X11-unix/X$X_DISPLAY" ] && kill -0 $xephyr_pid 2>/dev/null ;do
+          sleep 0.1
+        done
+        if [ ! -S "/tmp/.X11-unix/X$X_DISPLAY" ];then
+          warning "The guest has an X11 desktop, but Xephyr failed to open a window for it:\n$(cat "$rundir/log/xephyr.log")"
+          return
+        fi
+      fi
+      #the guest asks again after a reboot. The window is still open then, but the new boot has an empty /tmp
+      x_bind $X_DISPLAY "$(grep . "$rundir/guest/xserver-wanted" || echo $X_DISPLAY)" && sudo rm -f "$rundir/guest/xserver-wanted"
+    fi
+    sleep 0.3
+  done
+}
+
+cleanup() { #undo everything, whatever state it is in
+  trap '' EXIT SIGINT SIGTERM
+  [ -t 0 ] && echo -ne '\e]111\a' #terminal background color back to normal
+  status -n "Cleaning up... "
+  #a guest that hangs only listens to SIGKILL
+  sudo machinectl kill --signal=KILL "$VDESKTOP_MACHINE_NAME" &>/dev/null
+  sudo pkill -f "^[^ ]*python3 $DIRECTORY/port-forward /run/netns/$rundir_name "
+  kill $(jobs -p) &>/dev/null
+  [ "$(cat "/proc/$namespaces_pid/comm" 2>/dev/null)" != sleep ] || sudo kill "$namespaces_pid" 2>/dev/null
+  [ -z "$relay_socket" ] || rm -f "$relay_socket"
+  
+  network_stop
+  [ -z "${module_folders[*]}" ] || sudo rmdir "${module_folders[@]}" 2>/dev/null #systemd-nspawn made these
+  [ -z "${empty_files[*]}" ] || sudo find "${empty_files[@]}" -empty -delete 2>/dev/null #and these
+  umount_retry "$MOUNTPOINT"
+  umount_retry "$rundir/lower"
+  umount_retry "$rundir"
+  local number
+  for number in "${loop_devices[@]}" ;do
+    sudo losetup -d "/dev/loop$number" 2>/dev/null
+    sudo python3 -c 'import fcntl, sys; fcntl.ioctl(open("/dev/loop-control"), 0x4C81, int(sys.argv[1]))' "$number" 2>/dev/null
+  done
+  [ -z "$nbd" ] || sudo qemu-nbd --disconnect "$nbd" >/dev/null || warning "Failed to disconnect $drive from $nbd"
+  #systemd-nspawn leaves this behind if it was killed, and then refuses to start a guest with the same name
+  sudo umount -l "/run/systemd/nspawn/unix-export/$VDESKTOP_MACHINE_NAME" 2>/dev/null
+  sudo rmdir "$rundir" "$MOUNTPOINT" "/run/systemd/nspawn/unix-export/$VDESKTOP_MACHINE_NAME" 2>/dev/null
+  [ ! -z "$temporary" ] && sudo rm -rf "$temporary"
+  [ -z "$unfinished" ] || rm -f "$unfinished"
+  if [ ! -z "$loop" ];then
+    sudo losetup -d "$loop" || warning "Failed to remove $loop"
+  fi
+  [ -z "$original_nbd" ] || sudo qemu-nbd --disconnect "$original_nbd" >/dev/null || warning "Failed to disconnect $original from $original_nbd"
+  ! grep -qsz '/netboot$' "/proc/$netboot_pid/cmdline" || kill "$netboot_pid"
+  rm -f "$XDG_RUNTIME_DIR/$rundir_name.sock" "$state"
+  status_green "Done"
+}
+
+#the window belongs to the user, so only the commands that need it run as root
+if [ "$(id -u)" == 0 ];then
+  [ -z "$SUDO_USER" ] || [ "$SUDO_USER" == root ] && error "Please run vdesktop as a normal user, without sudo."
+  exec sudo -u "$SUDO_USER" --preserve-env HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)" USER="$SUDO_USER" XDG_RUNTIME_DIR="/run/user/$SUDO_UID" "$0" "$@"
+fi
+
+install_yad_py() { #the window is made with https://github.com/Botspot/yad-py. It does not replace the original yad
+  local folder root=(sudo) status
+  status "Installing yad-py..."
+  folder="$(mktemp -d)" || return 1
+  chmod 755 "$folder" #let the _apt user read it
+  #no terminal to type a password in: use a graphical prompt
+  sudo -n true 2>/dev/null || [ -t 0 ] || root=(pkexec)
+  wget -O "$folder/yad-py.deb" https://github.com/Botspot/yad-py/releases/latest/download/yad-py.deb && "${root[@]}" apt-get install -y "$folder/yad-py.deb"
+  status=$?
+  rm -rf "$folder"
+  return $status
+}
+
+update() { #get the latest version, for the next time that vdesktop starts. Not if somebody has changed the files in here, or while guests use them
+  [ "$VDESKTOP_AUTO_UPDATE" == yes ] && [ -d "$DIRECTORY/.git" ] && ! compgen -G "$XDG_RUNTIME_DIR/vdesktop-*.state" >/dev/null || return
+  [ -z "$(git -C "$DIRECTORY" status --porcelain --untracked-files=no 2>&1)" ] && timeout 60 git -C "$DIRECTORY" pull -q --ff-only
+}
+
+#everything from here to main_window is for the window. The list of images is on its left side. The rest opens in a pane on the right side, always one thing at a time
+
+image_icon() { #output the name of the icon for the image $1. Returns 1 if it does not exist
+  if [[ "$1" =~ ^https?:// ]];then
+    echo web
+  elif [ -b "$1" ];then
+    echo drive
+  elif [ -d "$1" ];then
+    echo folder
+  elif [ ! -e "$1" ];then
+    return 1
+  elif [[ "${1,,}" == *.iso ]];then
+    echo disc
+  else
+    echo image
+  fi
+}
+
+find_images() { #output the disk images in the folder $1. $2 is how many levels to search
+  find -L "$1" -maxdepth "$2" -type f \( -iname '*.img' -o -iname '*.iso' -o -iname '*.qcow2' \) 2>/dev/null | sort
+}
+
+has_images() { #is $1 a folder with disk images, and not the folder of a system?
+  [ -d "$1" ] && [ ! -e "$1/sbin/init" ] && [ ! -L "$1/sbin/init" ] && [ ! -z "$(find_images "$1" 2)" ]
+}
+
+list_images() { #output the rows of the list, each with an icon, a name and the image: what was used recently, drives, and what is in the image folders
+  local image name icon
+  load_settings
+  {
+    cut -f 2- "$config/recent" 2>/dev/null
+    #drives with partitions, but not the one with the system that is running
+    lsblk -dnpo PATH,TYPE | awk '$2 == "disk" {print $1}' | grep -v '/\(nbd\|zram\|ram\)' | while read -r image ;do
+      lsblk -nro TYPE "$image" | grep -qx part && ! lsblk -nro MOUNTPOINTS "$image" | grep -qx '/\|/boot\|/boot/firmware\|\[SWAP\]' && echo "$image"
+    done
+    #last, because a network folder can be slow
+    while IFS= read -r image ;do
+      image="${image/#~\//$HOME/}"
+      #not the folders in the home folder: there can be many
+      [ "${image%/}" == "$HOME" ] && find_images "$image" 1 || find_images "$image" 2
+    done <<< "$VDESKTOP_IMAGE_FOLDERS"
+  } | awk 'FILENAME != "-" {seen[$0] = 1; next} !seen[$0]++' <(cat "$config/hidden" 2>/dev/null) - | while IFS= read -r image ;do
+    icon="$(image_icon "$image")" || continue #on a drive that is not connected, or deleted
+    #no commands in here for normal images: there can be many
+    name="${image##*/}"
+    if [ "$icon" == drive ];then
+      grep -qxF "$(hidden_name "$image")" "$config/hidden" 2>/dev/null && continue
+      name="$(lsblk -dno MODEL,SIZE "$image" | xargs) ($name)"
+    fi
+    [[ "$name" == *[\&\<]* ]] && name="$(escape "$name")"
+    printf '%s\n' "$DIRECTORY/icons/$icon.png" "$name" "$image"
+  done
+}
+
+escape() { #yad would interpret text like <b>
+  sed 's/&/\&amp;/g ; s/</\&lt;/g' <<< "$1"
+}
+
+refresh_list() { #form feed clears the list
+  #one at a time, or their rows would mix
+  flock "$gui/list.lock" bash -c '{ echo $'"'\f'"'; list_images; } > "$gui/list"'
+}
+
+show() { #run yad in the pane. Its exit code is 252 if something else took its place
+  yad --pane=details --borders=10 "$@"
+}
+
+show_error() {
+  show --image="$DIRECTORY/icons/error.png" --no-markup --text="$1" --button="Back!$DIRECTORY/icons/back.png:0"
+}
+
+confirm() { #$1 is the question, $2 the label of the button
+  show --image="$DIRECTORY/icons/question.png" --no-markup --text="$1" --button="Cancel!$DIRECTORY/icons/cancel.png:1" --button="$2:0"
+}
+
+ask_name() { #ask for the name of a change list. $1 is the text, $2 is the suggestion
+  local name="$2" text="$1"
+  while true ;do
+    name="$(show --form --separator='' --text="$text" --field=Name: "$name" --button="Cancel!$DIRECTORY/icons/cancel.png:1" --button="OK!$DIRECTORY/icons/check.png:0")" || return 1
+    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]];then
+      text="$1"$'\n'"<b>Please use only letters, numbers, dots, dashes and underscores.</b>"
+    elif existing_changes | grep -qxF "$name" ;then
+      text="$1"$'\n'"<b>'$name' already exists.</b>"
+    else
+      echo "$name"
+      return 0
+    fi
+  done
+}
+
+vdesktop_command() { #output a command for a terminal, that runs vdesktop with $image. $1 are settings to put in front, the rest are the arguments after the image
+  echo "$1 ${DIRECTORY@Q}/vdesktop ${image@Q} ${*:2}"
+}
+
+run_in_terminal() { #wait until the terminal is closed. $1 is the command, $2 is 'close' to close it after success
+  local finish="echo; read -p 'Press Enter to close this window. '"
+  [ "$2" == close ] && finish=true
+  "$DIRECTORY/terminal-run" "if $1 ;then
+  $finish
+else
+  echo; read -p 'Something went wrong, see above. Press Enter to close this window. '
+fi" Vdesktop &>/dev/null
+}
+
+run_command() { #run vdesktop for $image, and show an error if it fails. $1 is the text to show, $2 is the change list, the rest is the command. The user was already asked, so answer yes
+  if sudo -n true 2>/dev/null ;then
+    { yes y | VDESKTOP_CHANGES="$2" "$DIRECTORY/vdesktop" "$image" "${@:3}" &>"$gui/log.$$" && touch "$gui/success.$$"
+      echo 100
+    } | show --progress --pulsate --auto-close --no-buttons --text="$1" >/dev/null
+    [ -f "$gui/success.$$" ] || { show_error "$(tail -n 5 "$gui/log.$$" | sed 's/\x1b\[[0-9;]*m//g')"; return 1; }
+  else
+    #sudo needs a password
+    run_in_terminal "yes y | $(vdesktop_command "VDESKTOP_CHANGES=${2@Q}" "${@:3}")" close
+  fi
+}
+
+find_image_files() { #set file to the image file of $image, or to nothing if it was not downloaded yet. Also sets changes_dir
+  load_settings #the window starts every function in a new shell
+  file="$image"
+  changes_dir=
+  [[ "$image" =~ ^https?:// ]] && file="$(downloaded_image "$image")"
+  [ -z "$file" ] || find_changes_dir "$file"
+}
+
+existing_changes() { #output the names of all change lists of $image
+  local file changes_dir
+  find_image_files
+  [ -d "$changes_dir" ] && ls "$changes_dir"
+}
+
+last_changes() { #output the change list that was used last for $image
+  load_settings
+  image="$image" awk -F '\t' '$2 == ENVIRON["image"] {print $1}' "$config/recent" 2>/dev/null | grep . || echo "$VDESKTOP_CHANGES"
+}
+
+check_image() { #find out if $image has a system that can be booted, and remember the answer in the file $1. If there is none, show the image again with a warning
+  exec {check_lock}>"$gui/check.lock"
+  flock $check_lock
+  #the user may have moved on to another image while this was waiting
+  [ "$(cat "$gui/shown")" == "$image" ] && [ ! -f "$1" ] && sudo -n true 2>/dev/null || return
+  #no: do not install anything
+  echo n | VDESKTOP_MACHINE_NAME="check-$$" "$DIRECTORY/vdesktop" "$file" check {check_lock}>&- &>"$gui/check.log"
+  #other errors say nothing about the image, for example if something else is using it
+  grep -q 'Found no Linux system\|Failed to open' "$gui/check.log" && echo no > "$1" || echo unknown > "$1"
+  exec {check_lock}>&-
+  [ "$(cat "$1")" == unknown ] || [ "$(cat "$gui/shown")" != "$image" ] || details "$image"
+}
+
+probe_link() { #find out how much of the link $image has to be downloaded before it can boot. The answer goes to the file $1, or to $1.failed
+  exec {probe_lock}>"$1.lock"
+  flock -n $probe_lock || return
+  if "$DIRECTORY/netboot" probe "$image" {probe_lock}>&- &>"$1.new" ;then
+    mv "$1.new" "$1"
+  else
+    sed 's/\x1b\[[0-9;]*m//g' "$1.new" > "$1.failed"
+  fi
+  exec {probe_lock}>&-
+  [ "$(cat "$gui/shown")" != "$image" ] || details "$image"
+}
+
+is_disc() { #is $image an installation disc, or a drive that one was flashed to? $file is its file, if it has one
+  if [ -b "$file" ];then
+    [ "$(lsblk -dno FSTYPE "$file")" == iso9660 ]
+  elif [ -f "$file" ] && [ -r "$file" ] && [ ! -f "$file.map" ];then
+    [ "$(blkid -p -s TYPE -o value "$file")" == iso9660 ]
+  else #on the web, or only some parts of it were downloaded
+    [[ "${file:-$image}" =~ \.[iI][sS][oO]$ ]]
+  fi
+}
+
+details() { #show an image. The last argument is the file, folder, drive or link. The list also passes its other columns
+  local file changes_dir text note= name lists= last guests check remove_tip='This does not delete anything. To get it back, use the Add button.' disc= last_start last_forget last_installer start=Desktop forget=FALSE output flags=() fields=() icon list_field=1
+  export image="${@: -1}"
+  load_settings
+  echo "$image" > "$gui/shown"
+  problem="$(find_image_files 2>&1)" || { show_error "$(sed 's/\x1b\[[0-9;]*m//g' <<< "$problem")"; return; }
+  find_image_files
+  
+  text="<big><b>$(escape "$(basename "$image")")</b></big>"$'\n'"$(escape "$image")"$'\n'
+  if [ -z "$file" ];then
+    remove_tip='Only the link is removed. To get it back, add the same link again.'
+    check="$gui/probe-$(md5sum <<< "$image" | head -c 16)"
+    if [ -f "$check" ];then
+      note="$(cat "$check")" icon=tip
+    elif [ ! -z "$(find "$check.failed" -newermt '-30 seconds' 2>/dev/null)" ];then #after that, try again
+      note="This link does not work right now. $(cat "$check.failed")" icon=error-24
+    else
+      note="This image is on the web. Checking how much has to be downloaded before it can boot…" icon=checking
+      probe_link "$check" &
+    fi
+  elif [[ "$image" =~ ^https?:// ]];then
+    remove_tip='The download and its change lists are not deleted. To get it back, add the same link again.'
+  fi
+  if [ -f "$file.map" ];then
+    text+=$'\n'"$(du -hL "$file" | cut -f1) of $(du -hL --apparent-size "$file" | cut -f1) were downloaded so far."
+  elif [ -f "$file" ];then
+    text+=$'\n'"Size: $(du -hL --apparent-size "$file" | cut -f1)"
+  fi
+  guests="$(guests_of "$(readlink -f "$file")")"
+  #if it has change lists, it was booted before
+  if [ ! -z "$file" ] && [ ! -f "$file.map" ] && [ -z "$guests" ] && [ -z "$(existing_changes)" ];then
+    check="$gui/check-$({ echo "$file"; stat -Lc '%s %Y' "$file"; lsblk -nro UUID,SIZE "$file"; } 2>/dev/null | md5sum | head -c 16)"
+    if [ "$(cat "$check" 2>/dev/null)" == no ];then
+      text+=$'\n\n'"<b>This cannot be booted.</b>"$'\n'"There is no Linux system on it. Windows and other systems that need their own kernel do not work in Vdesktop."
+      flags=(--image="$DIRECTORY/icons/error.png" --image-on-top --text="$text")
+      show "${flags[@]}" --button="Remove from this list!$DIRECTORY/icons/remove.png!$remove_tip:0" && remove_from_list
+      return
+    fi
+    check_image "$check" &
+  fi
+  [ -z "$guests" ] || text+=$'\n'"<b>In use right now</b>"
+  
+  last="$(last_changes)"
+  while IFS= read -r name ;do
+    [ "$name" == "$last" ] && name="^$name"
+    lists+="!$name"
+  done < <({ existing_changes; echo "$last"; } | sort -u)
+  is_disc && disc=yes
+  if [ "${VDESKTOP_DISCARD_ON_EXIT:-$disc}" == yes ];then
+    forget=TRUE
+  fi
+  [ "$VDESKTOP_BOOT_MODE" == cli ] && start='Command line'
+  #what was chosen the last time that this was booted
+  IFS=$'\t' read -r last_start last_forget last_installer name < <(name="$(hidden_name "$image")" awk -F '\t' '$4 == ENVIRON["name"]' "$config/options" 2>/dev/null)
+  
+  if [ ! -z "$note" ];then
+    fields+=(--field="$(escape "$note" | sed 's/\\/\\\\/g ; s/[:!]/\\&/g')!$DIRECTORY/icons/$icon.png:LBL" '')
+    list_field=2
+  fi
+  fields+=(
+    --field='Change list!!Your changes are kept in here, and the image stays as it is. Use several lists to have several versions of the same system.:CB' "${lists#!}"
+    --field='Start!!What to boot to.:CB' "$(sed "s/${last_start:-$start}/^&/" <<< 'Desktop!Command line')"
+    --field="Forget all changes at shutdown!$DIRECTORY/icons/forget.png!The change list stays as it was before. Installation discs always do this, like on a real computer.:CHK" "${last_forget:-$forget}"
+    --field="Boot as installer!$DIRECTORY/icons/install.png!Add an empty virtual drive to install the system to. You can choose where to store it after you click on Boot.:CHK" "${last_installer:-$([ "$disc" == yes ] && echo TRUE || echo FALSE)}"
+    --field="Manage change lists…!$DIRECTORY/icons/changes.png!Copy, rename or delete change lists.:FBTN" 'bash -c change_lists'
+    --field="Look at the files…!$DIRECTORY/icons/folder.png!Look at the files in this system without booting it, and change them.:FBTN" 'bash -c "browse_files %'$list_field'"'
+  )
+  [ -f "$file" ] || [ -b "$file" ] && [ ! -z "$(existing_changes)" ] && fields+=(--field="Burn to image…!$DIRECTORY/icons/save.png!To flash your version of this system, or to give it to somebody.:FBTN" 'bash -c "put_into_image %'$list_field'"')
+  [[ "$image" =~ ^https?:// ]] && [ ! -z "$file" ] && fields+=(--field="Delete the download…!$DIRECTORY/icons/trash.png!Free the space on your drive. This also deletes its change lists, but the link stays here.:FBTN" 'bash -c delete_download')
+  fields+=(--field="Remove from this list!$DIRECTORY/icons/remove.png!$remove_tip:FBTN" 'bash -c remove_from_list')
+  
+  output="$(show --form --no-focus --separator='\n' --image="$DIRECTORY/icons/$(image_icon "$image" || echo image)-64.png" --image-on-top --text="$text" "${fields[@]}" --button="Boot!$DIRECTORY/icons/boot.png!Start this system in a window. The terminal that opens is its console.:0")" || return
+  readarray -t output <<< "$output"
+  output=("${output[@]:list_field-1}")
+  
+  flags=("VDESKTOP_CHANGES=${output[0]@Q}")
+  #only if it was changed, because some installation discs keep changes by themselves
+  [ "${output[2]}" == "$forget" ] || flags+=("VDESKTOP_DISCARD_ON_EXIT=$([ "${output[2]}" == TRUE ] && echo yes || echo no)")
+  if [ "${output[3]}" == TRUE ];then
+    install_disc "${output[0]}" "${flags[*]}" "${output[1]}" "${output[2]}"
+    return
+  fi
+  remember_image "$image" "${output[0]}"
+  remember_options "${output[@]:1:3}"
+  run_and_return "$(vdesktop_command "${flags[*]}" "$([ "${output[1]}" == Desktop ] && echo gui || echo cli)")" close
+}
+
+run_and_return() { #run something in a terminal. Show the image again now, and once more after that if the user is still looking at it
+  local shown="$image"
+  { run_in_terminal "$@"; refresh_list; [ "$(cat "$gui/shown" 2>/dev/null)" != "$shown" ] || details "$shown"; } &
+  sleep 3 #until it is known to be running
+  refresh_list
+  [ "$(cat "$gui/shown")" != "$shown" ] || details "$shown"
+}
+
+browse_files() { #$1 is the change list
+  run_and_return "$(vdesktop_command "VDESKTOP_CHANGES=${1@Q}" files)" close
+}
+
+install_disc() { #ask for the drive, and boot $image with it. $1 is the change list, $2 are the settings for this boot, $3 and $4 are for remember_options
+  local output new number=
+  load_settings
+  new="$HOME/$(basename "$image" | sed 's/\.[^.]*$//')"
+  while [ -e "$new$number.img" ];do
+    number=$((${number:--1}-1))
+  done
+  output="$(show --form --separator='\n' --text='<b>Boot as installer</b>'$'\n''This boots the system with an empty virtual drive, which is stored in a new image file. Install the system to that drive. It is the only one that the installer can see, so your real drives are safe.'$'\n\n''After the installation, shut down and boot the new image from the list.' \
+    --field='New image:SFL' "$new$number.img" --field='Drive size (GB)!!The file only takes the space that is really used. 0 means the size from the settings.:NUM' "$(size_field "$VDESKTOP_DRIVE_SIZE")" \
+    --button="Back!$DIRECTORY/icons/back.png:1" --button="Boot!$DIRECTORY/icons/boot.png:0")"
+  case $? in
+    0) ;;
+    1) details "$image"; return ;;
+    *) return ;;
+  esac
+  readarray -t output <<< "$output"
+  if [ "$(realpath -m "${output[0]}")" == "$(realpath -m "$image")" ];then
+    show_error "The system cannot be installed to the image that it is booted from." && install_disc "$@"
+    return
+  elif [ -e "${output[0]}" ];then
+    confirm "'${output[0]}' already exists. Use it as the drive? The installer may erase what is on it." "Use it!$DIRECTORY/icons/check.png"
+    case $? in
+      0) ;;
+      1) install_disc "$@"; return ;;
+      *) return ;;
+    esac
+  fi
+  remember_image "$image" "$1"
+  remember_options "$3" "$4" TRUE
+  run_and_return "$(vdesktop_command "$2 VDESKTOP_DRIVE_SIZE=$(gigabytes "${output[1]}" "$VDESKTOP_DRIVE_SIZE")" install "${output[0]@Q}")"
+}
+
+delete_download() {
+  confirm "Delete the downloaded image and all of its change lists?"$'\n\n'"$image" "Delete!$DIRECTORY/icons/trash.png"
+  case $? in
+    0)
+      run_command 'Deleting…' main delete || return
+      #the link stays in the list, but the change list that was used last is gone
+      local recent="$(image="$image" awk 'BEGIN {FS = OFS = "\t"} $2 == ENVIRON["image"] {$1 = ""} 1' "$config/recent")"
+      echo "$recent" > "$config/recent"
+      refresh_list
+      details "$image"
+      ;;
+    1) details "$image" ;;
+  esac
+}
+
+remove_from_list() { #it stays away until the user adds or boots it again
+  mkdir -p "$config"
+  local others="$(forget_image "$image")"
+  echo "$others" > "$config/recent"
+  if [[ ! "$image" =~ ^https?:// ]];then
+    #otherwise it would be found again
+    hidden_name "$image" >> "$config/hidden"
+  fi
+  echo > "$gui/shown"
+  refresh_list
+  yad --close-pane=details
+}
+
+change_lists() { #the change lists of $image
+  local name new file changes_dir button folder target
+  echo "changes" > "$gui/shown"
+  find_image_files
+  name="$({
+      [ -d "$changes_dir" ] && for folder in "$changes_dir"/* ;do
+        [ -d "$folder" ] || continue
+        #most files belong to root, so the size is unknown if sudo needs a password
+        printf '%s\n' "$(basename "$folder")" "$(sudo -n du -sh "$folder/upper" 2>/dev/null | cut -f1)" "$(date -r "$folder" '+%Y-%m-%d %H:%M')"
+      done
+    } | show --list --text="<b>Change lists of $(escape "$(basename "$image")")</b>"$'\n'"Every list is a version of this system, with everything that was changed in it. The image itself stays as it is." \
+    --column=Name --column=Size --column='Last used' --print-column=1 --separator='' --expand-column=1 --dclick-action=true \
+    --button="Back!$DIRECTORY/icons/back.png:1" --button="New!$DIRECTORY/icons/new.png!Start over from the original image, and keep the other lists.:2" --button="Copy!$DIRECTORY/icons/copy.png!Keep the current state, and try something with the copy.:4" \
+    --button="Rename!$DIRECTORY/icons/edit.png:6" --button="Delete!$DIRECTORY/icons/trash.png:8")"
+  button=$?
+  case $button in
+    1) details "$image"; return ;;
+    2|4|6|8) ;;
+    *) return ;;
+  esac
+  
+  if [ $button == 2 ];then
+    new="$(ask_name 'Name of the new, empty change list. It is created when you boot it.')" && use_changes "$new" && return
+  elif [ -z "$name" ];then
+    show_error 'Please choose a change list first.' || return
+  elif [ $button == 4 ];then
+    new="$(ask_name "Name for the copy of '$name'" "$name-copy")" && { run_command "Copying '$name'…" "$name" fork "$new" || return; }
+  elif [ $button == 6 ];then
+    new="$(ask_name "New name for '$name'" "$name")" && { run_command "Renaming '$name'…" "$name" rename "$new" || return; }
+    [ -z "$new" ] || [ "$(last_changes)" != "$name" ] || remember_image "$image" "$new"
+  elif [ $button == 8 ];then
+    confirm "Delete the change list '$name'? Everything that was changed in it will be lost." "Delete!$DIRECTORY/icons/trash.png"
+    case $? in
+      0) run_command "Deleting '$name'…" "$name" discard || return ;;
+      1) ;;
+      *) return ;;
+    esac
+  fi
+  change_lists
+}
+
+use_changes() { #select a change list for the next boot
+  remember_image "$image" "$1"
+  refresh_list
+  details "$image"
+}
+
+put_into_image() { #$1 is the change list
+  local target file changes_dir
+  find_image_files
+  show --text="<b>Burn '$1' to image</b>"$'\n\n'"<b>New image</b>: a copy of the image that includes the changes. Nothing else is modified."$'\n\n'"<b>This image</b>: write the changes into the image itself, and delete the change list. This cannot be undone." \
+    --button="Back!$DIRECTORY/icons/back.png:1" --button="This image…!$DIRECTORY/icons/changes.png:2" --button="New image…!$DIRECTORY/icons/save.png:0"
+  case $? in
+    0)
+      target="$(show --form --separator='' --text='<b>Save as a new image</b>' --field='New file:SFL' "$HOME/$(basename "$file" | sed 's/\.[^.]*$//')-$1.${file##*.}" --button="Cancel!$DIRECTORY/icons/cancel.png:1" --button="Save!$DIRECTORY/icons/save.png:0")"
+      case $? in
+        0) run_and_return "yes y | $(vdesktop_command "VDESKTOP_CHANGES=${1@Q}" save "${target@Q}")" ;;
+        1) details "$image" ;;
+      esac
+      ;;
+    1) details "$image" ;;
+    2)
+      confirm "Write '$1' into this image? This cannot be undone."$'\n\n'"$file" "Write!$DIRECTORY/icons/save.png"
+      case $? in
+        0) run_and_return "yes y | $(vdesktop_command "VDESKTOP_CHANGES=${1@Q}" burn)" ;;
+        1) details "$image" ;;
+      esac
+      ;;
+  esac
+}
+
+link_to_path() { #output the path of a link from the file manager, like file:///home/pi/my.img or smb://server/share. Those of network drives are in /run/user/1000/gvfs
+  local script='import sys; from gi.repository import Gio; print(Gio.File.new_for_uri(sys.argv[1]).get_path() or "")'
+  python3 -c "$script" "$1" | grep . && return
+  #not connected yet. This works if no password is needed, or if it was saved
+  timeout 20 gio mount "$1" </dev/null &>/dev/null
+  python3 -c "$script" "$1" | grep .
+}
+
+add_image() { #let the user choose a file, folder or link
+  local new path
+  echo "add" > "$gui/shown"
+  new="$(show --form --separator='' --text='<b>Add a system</b>'$'\n'"An image (.img, .iso, .qcow2), a folder with images or with a system in it, or a link to an image on the web. You can also drop a file here." \
+    --field='File, folder or link:' "$1" \
+    --field="Choose a file…!$DIRECTORY/icons/image.png:FBTN" "@bash -c 'choose_file --title=\"Choose a disk image\" --file-filter=\"Disk Images | *.img *.iso *.qcow2 *.IMG *.ISO\" --file-filter=\"All files | *\"'" \
+    --field="Choose a folder…!$DIRECTORY/icons/folder.png:FBTN" "@bash -c 'choose_file --title=\"Choose a folder with images, or with a system in it\" --directory'" \
+    --button="Choose!$DIRECTORY/icons/next.png:0")" || return
+  if [[ "$new" == *://* ]] && [[ ! "$new" =~ ^https?:// ]];then
+    path="$(link_to_path "$new")"
+    if [ -z "$path" ];then
+      show_error "Could not connect to '$new'. Open it in the file manager first, then try again." && add_image "$new"
+      return
+    fi
+    new="$path"
+  fi
+  [[ "$new" == '~/'* ]] && new="$HOME/${new:2}"
+  if [[ ! "$new" =~ ^https?://. ]] && [ ! -e "$new" ];then
+    show_error "'$new' does not exist." && add_image "$new"
+    return
+  elif [[ "$new" =~ \.(xz|gz|zip|bz2|zst|7z)$ ]] && [ -f "$new" ];then
+    show_error 'This file is compressed. Unpack it first, then add the image that was in it.' && add_image "$new"
+    return
+  fi
+  [[ "$new" =~ ^https?:// ]] || new="$(realpath -ms "$new")"
+  add_and_show "$new"
+}
+
+choose_file() { #the output of an @ button changes the fields: this is for the first one
+  local file
+  file="$(yad --file --width=800 --height=500 --window-icon="$DIRECTORY/icons/logo-128.png" --class=vdesktop --name=vdesktop "$@")" && echo "1:$file"
+}
+
+add_and_show() {
+  image="$1"
+  if has_images "$1" ;then
+    add_folder "$1"
+    return
+  fi
+  remember_image "$1" "$(last_changes)"
+  refresh_list & #with many images, the user can already choose one while this is running
+  details "$1"
+}
+
+add_folder() { #search for images in the folder $1 from now on
+  echo "folder" > "$gui/shown"
+  load_settings
+  grep -qxF "$1" <<< "$VDESKTOP_IMAGE_FOLDERS" || save_settings "VDESKTOP_IMAGE_FOLDERS=${VDESKTOP_IMAGE_FOLDERS:+$VDESKTOP_IMAGE_FOLDERS$'\n'}$1"
+  refresh_list &
+  show --image="$DIRECTORY/icons/folder-64.png" --image-on-top --text="<big><b>$(escape "$(basename "$1")")</b></big>"$'\n'"$(escape "$1")"$'\n\n'"Images in this folder: $(find_images "$1" 2 | wc -l)"$'\n'"They are in the list on the left now. To remove the folder again, use the Settings button." --no-buttons
+}
+
+download_image() { #choose from the list of Raspberry Pi Imager
+  local list="$gui/systems" output
+  echo "download" > "$gui/shown"
+  if [ ! -s "$list" ];then
+    { wget -qO "$list.json" --timeout=20 https://downloads.raspberrypi.com/os_list_imagingutility_v4.json && "$DIRECTORY/list-systems" "$list.json" > "$list"
+      echo 100
+    } | show --progress --pulsate --auto-close --no-buttons --text='Getting the list of systems…' >/dev/null
+    [ -s "$list" ] || { show_error 'Failed to get the list of systems. Is there an internet connection?'; return; }
+  fi
+  output="$(show --list --text="<b>Download a system</b>"$'\n'"This is the list of Raspberry Pi Imager, without those that cannot run in Vdesktop. Not all of them were tested." \
+    --column=:IMG --column=Name --column=Size --column=Link:HD --print-column=4 --separator='' --expand-column=2 --search-column=2 --tooltip-column=4 --ellipsize=end --ellipsize-cols=2 \
+    --button="Paste a link…!$DIRECTORY/icons/web.png!Use an image from another website.:2" --button="Choose!$DIRECTORY/icons/next.png!Nothing is downloaded until you boot it.:0" < "$list")"
+  case $? in
+    0) [ -z "$output" ] || add_and_show "$output" ;;
+    2)
+      #the link is probably in the clipboard already
+      output="$({ [ -z "$WAYLAND_DISPLAY" ] && xclip -o -selection clipboard || wl-paste -n; } 2>/dev/null | head -n 1)"
+      [[ "$output" =~ ^https?://[^[:space:]]+$ ]] || output='https://'
+      add_image "$output"
+      ;;
+  esac
+}
+
+size_field() { #output a size like 32G or 512M as the value of a NUM field in GB. 0 stands for no size
+  numfmt --from=iec "${1:-0}" 2>/dev/null | awk '{gb = $1/2^30; print gb "!0..1048576!1!" (gb == int(gb) ? 0 : 2)}'
+}
+
+gigabytes() { #the opposite: output $1 GB as a size for the settings, or $2 if it is 0
+  awk -v unset="$2" '{if ($1 == 0) print unset; else if ($1 == int($1)) print $1 "G"; else printf "%.0fM\n", $1*1024}' <<< "$1"
+}
+
+list_settings() { #output the name and explanation of every setting, separated by a tab. The change list and the name of the guest are different for each image
+  awk '/^#/ {text = text (text ? "\\n" : "") substr($0, 2); next}
+    /^VDESKTOP_/ {split($0, part, "="); if (part[1] !~ /^VDESKTOP_(CHANGES|MACHINE_NAME)$/) print part[1] "\t" text}
+    {text = ""}' "$DIRECTORY/settings.env"
+}
+
+screen_size() { #check $1, and output it without spaces or capital letters
+  sed 's/ //g ; s/×/x/ ; s/.*/\L&/' <<< "$1" | grep -xE 'maximized|[1-9][0-9]{2,4}x[1-9][0-9]{2,4}'
+}
+
+save_settings() { #put settings like NAME=value into ~/.config/vdesktop/settings.env. Only what is different from the default, so that an update can improve the others
+  local setting output
+  mkdir -p "$config"
+  output="$(
+    grep -vE "^($(printf '%s\n' "$@" | sed -n 's/^\(VDESKTOP_[A-Z_]*\)=.*/\1/p' | paste -sd '|'))=" "$config/settings.env" 2>/dev/null || [ -s "$config/settings.env" ] || echo "#Your settings for vdesktop. They are explained in $DIRECTORY/settings.env"
+    source "$DIRECTORY/settings.env"
+    for setting in "$@" ;do
+      name="${setting%%=*}" setting="${setting#*=}"
+      [ "$setting" == "${!name}" ] || echo "$name=${setting@Q}"
+    done
+  )"
+  echo "$output" > "$config/settings.env"
+}
+
+settings() { #change ~/.config/vdesktop/settings.env. The fields and their explanations come from settings.env. If $1 is 'defaults', show those
+  local name names=() text label value fields=() output i
+  echo "settings" > "$gui/shown"
+  while IFS=$'\t' read -r name text ;do
+    names+=("$name")
+    value="$(source "$DIRECTORY/settings.env"; [ "$1" == defaults ] || [ ! -f "$config/settings.env" ] || source "$config/settings.env"; echo "${!name}")"
+    label="$(sed 's/^VDESKTOP_// ; s/^ENABLE_// ; s/_/ /g ; s/.*/\L&/ ; s/^./\U&/ ; s/\bgpu\b/GPU/I ; s/^Newer arm$/Emulate ARMv8.1 to 8.5 instructions/' <<< "$name")!!$(sed 's/[:!]/\\&/g' <<< "$(escape "$text")")"
+    case "$name" in
+      VDESKTOP_BOOT_MODE) fields+=(--field="$label:CB" "$(sed "s/\b$value\b/^&/" <<< 'gui!cli')") ;;
+      VDESKTOP_DISCARD_ON_EXIT) fields+=(--field="$label:CB" "$(sed "s/\b${value:-automatic}\b/^&/" <<< 'automatic!yes!no')") ;;
+      VDESKTOP_SCREEN_SIZE) #select the current one, and add it if it is not a common size
+        text='1024x768!1280x720!1280x800!1366x768!1600x900!1920x1080!2560x1440!maximized'
+        [[ "!$text!" == *"!$value!"* ]] || text="$value!$text"
+        fields+=(--field="$label:CBE" "$(sed "s/\b$value\b/^&/" <<< "$text")") ;;
+      VDESKTOP_EMULATOR) fields+=(--field="$label:CB" "$(sed "s/\b${value:-automatic}\b/^&/" <<< 'automatic!qemu')") ;;
+      VDESKTOP_*_FOLDER) fields+=(--field="$label:MDIR" "$value") ;; #unlike DIR, this can be empty or a folder that does not exist yet, and unlike CDIR, its window can choose an existing one
+      VDESKTOP_IMAGE_FOLDERS) fields+=(--field="Search these folders for images (one per line)!!${label#*!!}:TXT" "${value//\\/\\\\}") ;;
+      VDESKTOP_DRIVE_SIZE|VDESKTOP_MAX_MEMORY) fields+=(--field="${label/!!/ (GB)!!}\\n0 means the default:NUM" "$(size_field "$value")") ;;
+      *)
+        if [[ "$value" =~ ^(yes|no)$ ]];then
+          fields+=(--field="$label:CHK" "$([ "$value" == yes ] && echo TRUE || echo FALSE)")
+        else
+          fields+=(--field="$label" "$value")
+        fi
+        ;;
+    esac
+  done < <(list_settings)
+  
+  output="$(show --form --scroll --separator='\n' --text="<b>Settings</b>"$'\n'"Hold the mouse over a setting to see what it does. They are used the next time that you boot something." "${fields[@]}" \
+    --button="Show defaults!$DIRECTORY/icons/undo.png!Nothing is changed until you save.:3" --button="Save!$DIRECTORY/icons/save.png:0")"
+  case $? in
+    3) settings defaults; return ;;
+    0) ;;
+    *) return ;;
+  esac
+  readarray -t output <<< "$output"
+  for i in "${!names[@]}" ;do
+    value="$(sed 's/^TRUE$/yes/ ; s/^FALSE$/no/ ; s/^automatic$//' <<< "${output[$i]}")"
+    case "${names[$i]}" in
+      VDESKTOP_SCREEN_SIZE) value="$(screen_size "$value" || echo "$(source "$DIRECTORY/settings.env"; echo "${!names[$i]}")")" ;;
+      VDESKTOP_DRIVE_SIZE|VDESKTOP_MAX_MEMORY) value="$(gigabytes "$value" "$(source "$DIRECTORY/settings.env"; echo "${!names[$i]}")")" ;;
+      VDESKTOP_IMAGE_FOLDERS)
+        value="$(printf '%b\n' "$value" | grep . | while IFS= read -r name ;do
+          #links of the file manager, like smb://
+          [[ "$name" == *://* ]] && link_to_path "$name" || echo "$name"
+        done)"
+        ;;
+    esac
+    output[$i]="${names[$i]}=$value"
+  done
+  save_settings "${output[@]:0:${#names[@]}}"
+  refresh_list &
+  show --image="$DIRECTORY/icons/check.png" --text='Saved.' --no-buttons --timeout=2
+  [ $? == 252 ] || yad --close-pane=details
+}
+
+main_window() { #for normal use, this is all that the user needs
+  if [ ! -x /usr/lib/yad-py/bin/yad ];then
+    install_yad_py
+    [ -x /usr/lib/yad-py/bin/yad ] || error "yad-py could not be installed. Install it manually: https://github.com/Botspot/yad-py"
+  fi
+  export PATH="/usr/lib/yad-py/bin:$PATH" DIRECTORY config
+  install_icon
+  update &
+  
+  export gui="$(mktemp -d)" #temporary files of this window
+  [ -d "$gui" ] || error "Failed to create a temporary folder"
+  trap 'rm -rf "$gui"' EXIT
+  mkfifo "$gui/list"
+  exec {list}<>"$gui/list"
+  list_images > "$gui/list" &
+  
+  #the buttons and the list run functions of this script
+  export -f $(declare -F | awk '{print $3}')
+  yad --list --title=Vdesktop --window-icon="$DIRECTORY/icons/logo-128.png" --class=vdesktop --name=vdesktop --width=330 --height=560 \
+    --image="$DIRECTORY/icons/logo-64.png" --image-on-top --text='<span size="xx-large"><b>Vdesktop</b></span>'$'\n''Boot any Linux image in a window,'$'\n''at native speed' \
+    --no-headers --column=:IMG --column=Name --column=Image:HD --tooltip-column=3 --search-column=2 --ellipsize=end --ellipsize-cols=2 --select-action='bash -c "details %s"' --dclick-action='bash -c "details %s"' \
+    --add-pane=details:right:610 --pane-text='Choose a system on the left, or add one' \
+    --button="Add!$DIRECTORY/icons/add.png!Use an image, a folder or a link.:bash -c add_image" --button="Download!$DIRECTORY/icons/download.png!Choose from many systems on the web.:bash -c download_image" \
+    --button="Settings!$DIRECTORY/icons/settings.png:bash -c settings" <&$list >/dev/null
+}
+
+load_settings
+if [ -z "$1" ] && [ ! -z "$WAYLAND_DISPLAY$DISPLAY" ];then
+  main_window
+  exit 0
+elif [ -z "$1" ];then
+  usage
+  exit 1
+elif [ "$1" == help ] || [ "$1" == --help ] || [ "$1" == -h ];then
+  usage
+  exit 0
+fi
+
+mode="${2:-$VDESKTOP_BOOT_MODE}"
+VDESKTOP_SCREEN_SIZE="$(screen_size "$VDESKTOP_SCREEN_SIZE")" || error "VDESKTOP_SCREEN_SIZE must be a size like 1280x720, or maximized."
+drive=
+if [ "$mode" == install ];then
+  [ -z "$3" ] && error "Please choose a file for the new system: $0 $1 install my.img"
+  drive="$(realpath -m "$3")"
+  mode=gui
+fi
+
+#an image on a web server becomes a file that is empty at first, see netboot
+link=
+if [[ "$1" =~ ^https?:// ]];then
+  link="$1"
+  if [[ "$mode" =~ ^(gui|cli|files|burn|save)$ ]];then
+    status "Looking at $1"
+    file="$(netboot_folder "$1")/$("$DIRECTORY/netboot" prepare "$1" "$(netboot_folder "$1")")" || error "Failed to get $1"
+  else
+    file="$(downloaded_image "$1")"
+    [ -z "$file" ] && error "$1 was never booted"
+  fi
+  set -- "$file" "${@:2}"
+  status "It is stored in $1"
+fi
+
+if [ ! -e "$1" ];then
+  usage
+  error "\n'$1' does not exist."
+fi
+original="$(readlink -f "$1")"
+[ "$original" == / ] && error "You cannot boot the system that is already running."
+[[ "$VDESKTOP_CHANGES" == */* ]] && error "The name of a change list cannot contain a slash: '$VDESKTOP_CHANGES'"
+
+#name the guest after its image, so that different ones can run at once
+if [ -z "$VDESKTOP_MACHINE_NAME" ];then
+  VDESKTOP_MACHINE_NAME="$(basename "$(realpath -ms "$1")" | sed 's/\.\(img\|iso\|qcow2\)$//')"
+  [ "$VDESKTOP_CHANGES" == main ] || VDESKTOP_MACHINE_NAME+="-$VDESKTOP_CHANGES"
+fi
+#it has to be a valid hostname
+VDESKTOP_MACHINE_NAME="$(tr -cs 'a-zA-Z0-9' - <<< "$VDESKTOP_MACHINE_NAME" | head -c 60 | sed 's/^-// ; s/-$//')"
+VDESKTOP_MACHINE_NAME="${VDESKTOP_MACHINE_NAME:-guest}"
+MOUNTPOINT="/media/$USER/$VDESKTOP_MACHINE_NAME"
+rundir_name="vdesktop-$VDESKTOP_MACHINE_NAME"
+rundir="/run/$rundir_name"
+state="$XDG_RUNTIME_DIR/$rundir_name.state"
+name_checksum="$(cksum <<< "$VDESKTOP_MACHINE_NAME" | awk '{print $1}')"
+number=$((name_checksum%200+1))
+
+find_changes_dir "$1"
+changes="$changes_dir/$VDESKTOP_CHANGES"
+
+#where programs for containers put overlays of their own. Those have the same kind of notes and special files as the change list, so these folders are always copied exactly
+container_folders=(/var/lib/docker /var/lib/containerd /var/lib/containers)
+
+#find missing dependencies
+missing=()
+command -v systemd-nspawn >/dev/null || missing+=(systemd-container)
+[ "$VDESKTOP_ENABLE_NETWORK" == yes ] && ! sudo which nft >/dev/null && missing+=(nftables)
+command -v qemu-nbd >/dev/null || missing+=(qemu-utils) #for qcow2 images, virtual drives, and images on a network folder
+#for the emulators, and the libraries that are compiled for some guests
+command -v gcc >/dev/null || missing+=(gcc)
+[ -f /usr/include/stdio.h ] || missing+=(libc6-dev)
+command -v wget >/dev/null || missing+=(wget)
+command -v xz >/dev/null || missing+=(xz-utils)
+if [ "$mode" == gui ];then
+  command -v Xephyr >/dev/null || missing+=(xserver-xephyr)
+  command -v xprop >/dev/null || missing+=(x11-utils)
+  command -v xclip >/dev/null || missing+=(xclip)
+  command -v wl-paste >/dev/null || missing+=(wl-clipboard)
+  command -v xauth >/dev/null || missing+=(xauth)
+  PATH="$PATH:/usr/sbin" command -v getcap >/dev/null || missing+=(libcap2-bin)
+fi
+if [ ! -z "${missing[*]}" ];then
+  install_packages "${missing[@]}" || error "vdesktop cannot run without ${missing[*]}"
+fi
+
+#is a guest with this name running? If its vdesktop was killed, nobody has cleaned up after it. Every guest has its own state file, so this never touches the others
+machinectl show "$VDESKTOP_MACHINE_NAME" &>/dev/null && running=yes
+if [ -f "$state" ];then
+  if state_users | grep -qx "$(sed -n 's/^owner=//p' "$state")" ;then
+    running=yes
+  elif [ "$running" == yes ];then
+    error "'$VDESKTOP_MACHINE_NAME' is still running, but its vdesktop was killed. Shut it down first. If that does not work: sudo machinectl terminate $VDESKTOP_MACHINE_NAME"
+  else
+    status "The last vdesktop for '$VDESKTOP_MACHINE_NAME' was killed. Removing what it left behind"
+    (source "$state"; kill $(state_users) 2>/dev/null; cleanup)
+  fi
+fi
+if [[ "$mode" =~ ^(gui|cli|files|check|burn|save)$ ]];then
+  [ "$running" == yes ] && error "'$VDESKTOP_MACHINE_NAME' is already running. To run it a second time, use another change list with VDESKTOP_CHANGES, or another name with VDESKTOP_MACHINE_NAME."
+  for folder in "$MOUNTPOINT" "$rundir" ;do
+    mountpoint -q "$folder" && error "$folder is already in use. Unmount it, or choose another name with VDESKTOP_MACHINE_NAME."
+  done
+fi
+
+#several guests can use the same image, because vdesktop only reads it. But not while something writes to it, and burn needs it alone
+if [ -f "$original" ];then
+  in_use="$(sudo losetup -nO RO,NAME -j "$original" | awk -v mode="$mode" '$1 == 0 || mode == "burn" {print $2}')"
+  [ ! -z "$in_use" ] && error "$original is already in use by $in_use"
+fi
+
+case "$mode" in
+  gui)
+    install_icon
+    #find the screen of the host
+    if [ -z "$WAYLAND_DISPLAY" ] && [ -z "$DISPLAY" ];then
+      #for running with sudo, or from ssh
+      WAYLAND_DISPLAY="$(cd "$XDG_RUNTIME_DIR" && ls -d wayland-? 2>/dev/null | head -n1)"
+      [ -z "$WAYLAND_DISPLAY" ] && error "No desktop is running here to open a window on. To boot without one, use: $0 $1 cli"
+      export WAYLAND_DISPLAY
+    fi
+    #the socket name can also be a full path
+    [ ! -z "$WAYLAND_DISPLAY" ] && host_wayland="$(cd "$XDG_RUNTIME_DIR" && realpath "$WAYLAND_DISPLAY")"
+    
+    #first X display number that nobody uses. $number is different for every machine name, in case that two guests are started at the same moment
+    X_DISPLAY=$((number+10))
+    while [ -e "/tmp/.X11-unix/X$X_DISPLAY" ];do
+      X_DISPLAY=$((X_DISPLAY+1))
+    done
+    ;;
+  cli|files)
+    ;;
+  check)
+    #these do not like it if the same filesystem is mounted a second time
+    [ -b "$original" ] && lsblk -nro FSTYPE,MOUNTPOINTS "$original" | grep -q '^\(btrfs\|xfs\) /' && error "$1 is mounted. Unmount it first."
+    ;;
+  list)
+    [ -d "$changes_dir" ] || error "There are no change lists for $1 yet"
+    echo "Change lists of $1:"
+    for folder in "$changes_dir"/* ;do
+      echo "  $(basename "$folder")   $(sudo du -sh "$folder/upper" | awk '{print $1}')   last used $(date -r "$folder" '+%Y-%m-%d %H:%M')"
+    done
+    exit 0
+    ;;
+  fork)
+    [ -d "$changes" ] || error "There is no change list '$VDESKTOP_CHANGES' for $1"
+    [ -z "$3" ] || [[ "$3" == */* ]] && error "Please give the new change list a name: $0 $1 fork <name>"
+    [ -e "$changes_dir/$3" ] && error "There already is a change list '$3'"
+    lock_changes --shared
+    status "Copying change list '$VDESKTOP_CHANGES' to '$3'..."
+    sudo cp -a --reflink=auto "$changes" "$changes_dir/$3" || error "Failed to copy the change list"
+    status_green "Done. Boot it with: VDESKTOP_CHANGES=$3 $0 $1"
+    exit 0
+    ;;
+  rename)
+    [ -d "$changes" ] || error "There is no change list '$VDESKTOP_CHANGES' for $1"
+    [ -z "$3" ] || [[ "$3" == */* ]] && error "Please give the change list a new name: $0 $1 rename <name>"
+    [ -e "$changes_dir/$3" ] && error "There already is a change list '$3'"
+    lock_changes
+    sudo mv -T "$changes" "$changes_dir/$3" || error "Failed to rename the change list"
+    status_green "Done. Boot it with: VDESKTOP_CHANGES=$3 $0 $1"
+    exit 0
+    ;;
+  delete)
+    [ -z "$link" ] && error "Only images that vdesktop has downloaded can be deleted this way."
+    [ -z "$(guests_of "$original")" ] || error "$1 is still in use by $(guests_of "$original")"
+    read -p "Delete $1 and all of its change lists? [y/N] " answer
+    [ "$answer" == y ] || error "Nothing was deleted."
+    sudo rm -rf "$(netboot_folder "$link")" "$changes_dir" || error "Failed to delete $1"
+    status_green "Deleted."
+    exit 0
+    ;;
+  discard)
+    [ -d "$changes" ] || error "There is no change list '$VDESKTOP_CHANGES' for $1"
+    lock_changes
+    read -p "Delete change list '$VDESKTOP_CHANGES' ($(sudo du -sh "$changes/upper" | awk '{print $1}')) of $1? [y/N] " answer
+    [ "$answer" == y ] || error "Nothing was deleted."
+    sudo rm -rf "$changes" || error "Failed to delete $changes"
+    remove_changes_dir
+    status_green "Deleted. The next boot starts from the original."
+    exit 0
+    ;;
+  burn)
+    [ -d "$changes" ] || error "There is no change list '$VDESKTOP_CHANGES' for $1"
+    lock_changes
+    #a change list only makes sense on top of the original that it was made from
+    others="$(ls "$changes_dir" | grep -vxF "$VDESKTOP_CHANGES")"
+    [ ! -z "$others" ] && error "Burning '$VDESKTOP_CHANGES' would break the other change lists of $1:\n$others\nMake a copy of the original for them, or discard them first."
+    read -p "Write change list '$VDESKTOP_CHANGES' into $1? This cannot be undone. [y/N] " answer
+    [ "$answer" == y ] || error "Nothing was written."
+    ;;
+  save)
+    [ -d "$changes" ] || error "There is no change list '$VDESKTOP_CHANGES' for $1"
+    [ -d "$original" ] && error "Only images and drives can be saved as a new image, and $1 is a folder."
+    [ -z "$3" ] && error "Please choose a file for the new image: $0 $1 save new.img"
+    target="$(realpath -m "$3")"
+    [ -e "$target" ] && error "$target already exists."
+    lock_changes --shared
+    ;;
+  *)
+    usage
+    error "\nUnknown mode '$mode'."
+    ;;
+esac
+
+[[ "$mode" =~ ^(gui|cli|files)$ ]] && remember_image "${link:-$(realpath -ms "$1")}" "$VDESKTOP_CHANGES"
+
+#only one can create this folder, even if two are started at the same moment
+sudo mkdir "$rundir" || error "Failed to create $rundir"
+trap cleanup EXIT
+trap 'exit 1' SIGINT SIGTERM
+exec {state_fd}>"$state"
+echo "owner=$$" >&$state_fd
+remember original drive
+
+#runtime files in RAM. dev is needed because it holds the graphics device, and guest/ will be /run/vdesktop inside the guest
+sudo mkdir -p "$MOUNTPOINT" || error "Failed to create $MOUNTPOINT"
+sudo_mount -t tmpfs -o mode=755,dev,exec,size=64M tmpfs "$rundir" || error "Failed to mount $rundir"
+sudo mkdir -p "$rundir/"{lower,boot,units,units-control,units-user,log}
+sudo chown "$USER:" "$rundir/log"
+
+if [ "$mode" == burn ] || [ "$mode" == save ];then
+  [ ! -f "$original.map" ] || "$DIRECTORY/netboot" finish "$original" || error "Failed to download the rest of $original"
+  if [ "$mode" == save ];then
+    #same as burn, but with a copy
+    status "Copying $original to $target..."
+    unfinished="$target.part" #cleanup removes this
+    remember unfinished
+    sudo cp --reflink=auto --sparse=always "$original" "$unfinished" && sudo chown "$USER:" "$unfinished" || error "Failed to copy $original"
+    original="$unfinished"
+    set -- "$target"
+  fi
+  mount_original rw
+  boot_partitions="$(find_guest_boot)"
+  
+  #images have little free space. Make the last partition bigger if the changes do not fit
+  needed=$(($(sudo du -sB1 "$changes/upper" | awk '{print $1}') + 200000000))
+  free=$(($(df -B1 --output=avail "$rundir/lower" | tail -n1)))
+  if [ $needed -gt $free ];then
+    [ -z "$original_nbd" ] || error "The changes need $((needed/1000000)) MB, but $1 only has $((free/1000000)) MB free. Vdesktop cannot make this kind of image bigger."
+    [ "$root_partition" == "$(echo "$partitions" | tail -n1)" ] && [ -f "$original" ] && [ "$loop" != "$root_partition" ] || error "$1 does not have enough free space for the changes: $((needed/1000000)) MB needed, $((free/1000000)) MB free"
+    [ "$(findmnt -no FSTYPE "$rundir/lower")" == btrfs ] && ! sudo which btrfs >/dev/null && error "The changes do not fit. To make $1 bigger, install btrfs-progs first: sudo apt install btrfs-progs"
+    status "Making $1 $(((needed-free)/1000000)) MB bigger, so that the changes fit"
+    sudo umount "$rundir/lower"
+    truncate -s "+$((needed-free))" "$original" && sudo losetup -c "$loop" || error "Failed to enlarge $original"
+    sudo sfdisk --relocate gpt-bak-std "$loop" &>/dev/null #does nothing on images without GPT
+    echo ", +" | sudo sfdisk -q --no-reread -N "${root_partition##*p}" "$loop" || error "Failed to enlarge the partition"
+    sudo partx -u "$loop"
+    if [ "$(sudo blkid -p -o value -s TYPE "$root_partition")" == btrfs ];then
+      sudo_mount -o "$root_options" "$root_partition" "$rundir/lower" || error "Failed to mount $root_partition"
+      sudo btrfs filesystem resize max "$rundir/lower" >/dev/null || error "Failed to enlarge the filesystem"
+    else
+      sudo e2fsck -fp "$root_partition" >/dev/null
+      sudo resize2fs "$root_partition" 2>/dev/null || error "Failed to enlarge the filesystem"
+      sudo_mount "$root_partition" "$rundir/lower" || error "Failed to mount $root_partition"
     fi
   fi
   
-  echo -e "\e[97mAlmost done...\e[0m"
+  status "Writing the changes..."
+  #a deleted file is a character device with number 0,0 in the change list
+  while IFS= read -r -d '' file ;do
+    [ "$(sudo stat -c %t,%T "$changes/upper/$file")" == 0,0 ] && sudo rm -rf "$rundir/lower/$file"
+  done < <(sudo find "$changes/upper" -type c -printf '%P\0')
+  #a folder that was deleted and made again is marked as opaque: nothing of the old one is left
+  while IFS= read -r file ;do
+    sudo find "$rundir/lower/${file#"$changes/upper/"}" -mindepth 1 -delete 2>/dev/null
+  done < <(sudo getfattr -Rhn trusted.overlay.opaque --absolute-names "$changes/upper" 2>/dev/null | sed -n 's/^# file: //p')
   
-  rm "${DIRECTORY}/machine-id" &>/dev/null
-  machinectl poweroff vdesktop &>/dev/null
-  
-  #kill all subprocesses on exit
-  kill $(jobs -p) &>/dev/null
-  
-  echo -e "\e[92mDone!\n\e[0m"
-  
+  #--checksum: an updated file can have the same size and date as the old one, and rsync would skip it
+  #the other partitions and subvolumes have a complete copy in the change list. FAT has no owners and permissions
+  boot_flags=()
+  while IFS=' ' read partition folder options ;do
+    [ -z "$partition" ] && continue
+    [ -d "$changes/upper$folder" ] || continue
+    sudo_mount -o "$options" "$partition" "$rundir/boot" || error "Failed to mount $partition"
+    copy_flags=(-aHAX --no-devices --filter='-x trusted.overlay.*')
+    mount_units | grep -q " $folder$" && copy_flags=(-aHAX) #see container_folders
+    [ "$(findmnt -no FSTYPE "$rundir/boot")" == vfat ] && copy_flags=(-rt --modify-window=2)
+    #/boot/efi can be another partition inside of /boot
+    while IFS=' ' read -r _ inside _ ;do
+      [[ "$inside" == "$folder"/* ]] && copy_flags+=(--exclude="${inside#"$folder"}/*")
+    done <<< "$boot_partitions"
+    sudo rsync --checksum "${copy_flags[@]}" --delete "$changes/upper$folder/" "$rundir/boot/" || error "Failed to write to $partition"
+    sudo umount "$rundir/boot"
+    boot_flags+=(--exclude="$folder/*")
+  done <<< "$boot_partitions"
+  for folder in "${container_folders[@]}" ;do
+    [ -d "$changes/upper$folder" ] || continue
+    sudo mkdir -p "$rundir/lower$folder"
+    sudo rsync --checksum -aHAX --delete "$changes/upper$folder/" "$rundir/lower$folder/" || error "Failed to write $folder to $1"
+    boot_flags+=(--exclude="$folder/*")
+  done
+  #-x is a filter for extended attributes: leave out the notes of overlayfs
+  sudo rsync --checksum -aHAX --info=nonreg0 --no-devices --filter='-x trusted.overlay.*' "${boot_flags[@]}" "$changes/upper/" "$rundir/lower/" || error "Failed to write the changes to $1. They are still in $changes"
+  sync
+  if [ "$mode" == save ];then
+    mv -n "$unfinished" "$target" || error "Failed to create $target"
+    remember_image "$target" main
+    status_green "The new image is $target"
+    exit 0
+  fi
+  sudo rm -rf "$changes"
+  remove_changes_dir
+  status_green "All changes are now part of $1"
   exit 0
-}
-
-#create vdesktop convenience launcher
-if [ ! -e /usr/local/bin/vdesktop ];then
-  ln -s "${DIRECTORY}/vdesktop-runner" /usr/local/bin/vdesktop
-  chmod u+x /usr/local/bin/vdesktop
-  echo "Created a vdesktop script in /usr/bin. You can now run the command "\'"vdesktop"\'" directly, instead of $0! And you don"\'"t have to use sudo!"
-  echo "Waiting 10 seconds before proceeding."
-  sleep 10
 fi
 
-#run cleanup on exit
-trap cleanup EXIT
-trap cleanup SIGINT
-trap cleanup SIGTERM
+sudo cp -r "$DIRECTORY/guest" "$rundir/guest"
+sudo chown -R root: "$rundir/guest"
 
-#load env file
-if [ -z "$3" ];then
-  source "${DIRECTORY}/settings.env"
-else
-  if [ "$3" == 'noenv' ];then
-    true #don't source any env file
+#mount the guest: the original at the bottom, the change list on top of it
+case "$mode" in
+  files) status "Opening $original" ;;
+  check) status "Looking for a system on $original" ;;
+  *) status "Booting $original" ;;
+esac
+mount_original ro
+if [ "$mode" == check ];then
+  status_green "There is a Linux system on $1"
+  exit 0
+fi
+#where the guest's changes go. $layers is what lies below that
+layers="$rundir/lower"
+
+#an installation disc forgets everything at shutdown, unless its boot menu asks to keep it: 'persistence' on debian, 'persistent' on ubuntu. The first entry of the menu counts
+if mountpoint -q "$rundir/disc" ;then
+  live_options="$(sudo find "$rundir/disc" -maxdepth 5 -type f \( -name '*.cfg' -o -name '*.conf' \) -exec sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba}' {} + 2>/dev/null | grep -aoE '(boot=(live|casper)|/casper/vmlinuz|root=live:|(archiso|miso|artix)[a-z]*=).*' | head -n1 | tr -s ' \t' '\n' | grep -v '[$%"\\]' | tr '\n' ' ')"
+  if [ -z "$VDESKTOP_DISCARD_ON_EXIT" ] && [[ " $live_options " != *' persistence '* ]] && [[ " $live_options " != *' persistent '* ]];then
+    VDESKTOP_DISCARD_ON_EXIT=yes
+    status "This is an installation disc, which starts fresh every time. To keep your changes, use: VDESKTOP_DISCARD_ON_EXIT=no"
+  fi
+fi
+
+[ -d "$changes" ] && lock_changes $([ "$VDESKTOP_DISCARD_ON_EXIT" == yes ] && echo --shared)
+if [ "$VDESKTOP_DISCARD_ON_EXIT" == yes ];then
+  status "Nothing that you change will be kept"
+  [ -d "$changes" ] && layers="$changes/upper:$layers"
+  temporary="$(mktemp -d /var/tmp/vdesktop.XXXXXX)" || error "Failed to create a folder for temporary changes"
+  remember temporary
+  changes="$temporary"
+fi
+if [ ! -d "$changes/upper" ];then
+  mkdir -p "$changes" && sudo mkdir "$changes/upper" "$changes/work" || error "Failed to create a change list in $changes"
+  sudo chown --reference="$rundir/lower" "$changes/upper"
+  sudo chmod --reference="$rundir/lower" "$changes/upper"
+  new_changes=yes
+  [ -z "$lock" ] && lock_changes
+fi
+touch "$changes"
+[ -z "$changes_owner" ] || [ ! -d "$changes_dir" ] || echo "$changes_owner" > "$changes_dir/.image"
+mount_layers || error "Failed to combine $original with the change list in $changes.\nThe change list has to be on a Linux filesystem like ext4."
+
+#an overlay does not include what is mounted inside of its layers, so a new change list starts with a copy of the boot files and of other subvolumes
+if [ "$new_changes" == yes ] && [ "$layers" == "$rundir/lower" ];then
+  while IFS=' ' read partition folder options ;do
+    [ -z "$partition" ] && continue
+    sudo_mount -o "ro,$options" "$partition" "$rundir/boot" || error "Failed to mount $partition"
+    sudo mkdir -p "$MOUNTPOINT$folder"
+    copy_flags=(-a)
+    target="$MOUNTPOINT"
+    mount_units | grep -q " $folder$" && target="$changes/upper" #may have the storage of docker, see container_folders
+    [ "$(findmnt -no FSTYPE "$rundir/boot")" == vfat ] && copy_flags=(-r --preserve=timestamps)
+    sudo cp "${copy_flags[@]}" "$rundir/boot/." "$target$folder" || error "Failed to copy the files of $partition"
+    sudo umount "$rundir/boot"
+  done <<< "$(find_guest_boot)"
+  if [ ! -z "$deployment" ];then
+    sudo cp -a "$deployment/../../var/." "$MOUNTPOINT/var" || error "Failed to copy /var"
+  fi
+fi
+
+if [ "$mode" == files ];then
+  status_green "The files are in $MOUNTPOINT"
+  status "What you change there goes to the change list '$VDESKTOP_CHANGES'. Most files belong to root, so use sudo to change them."
+  [ -z "$WAYLAND_DISPLAY$DISPLAY" ] || xdg-open "$MOUNTPOINT" </dev/null &>/dev/null &
+  read -p "When you are done, press Enter here. "
+  exit 0
+fi
+
+#which type of processor is the guest made for? The header of every program has a number for it
+case "$(uname -m):$(sudo od -An -tu2 -j18 -N2 "$MOUNTPOINT$(init_program)" | tr -d ' ')" in
+  *:62) arch=x86_64 ;;
+  *:183) arch=aarch64 ;;
+  *:40) arch=arm ;;
+  *:3) arch=i386 ;;
+  *:243) arch=riscv64 ;;
+  *) arch="$(uname -m)" ;;
+esac
+case "$(uname -m):$arch" in
+  x86_64:x86_64|x86_64:i386|aarch64:aarch64|aarch64:arm|arm*:arm) emulate="$TEST_EMULATE" ;;
+  *) emulate=yes ;;
+esac
+
+#the processor type is not everything: some arm64 processors cannot run 32-bit programs, and some programs cannot handle the page size of the kernel. So try it
+if [ "$emulate" != yes ];then
+  native_problem="$(run_natively)" || emulate=fallback
+  if [ "$emulate" == fallback ];then
+    warning "The programs of this system do not run on this computer:\n  $native_problem$(explain_problem)"
+  elif [ "$arch" == arm ] && [ "$(getconf PAGESIZE)" != 4096 ];then
+    warning "This kernel uses $(getconf PAGESIZE) byte pages. Some 32-bit programs, like Chromium, may not start.$(kernel_hint)"
+  fi
+fi
+
+if [ "$emulate" == yes ] || [ "$emulate" == fallback ];then
+  [ "$(printf '%s\n' 6.7 "$(uname -r)" | sort -V | head -n1)" == 6.7 ] || error "Vdesktop can run $arch programs with an emulator, but that needs Linux 6.7 or newer. This is $(uname -r)."
+  emulator=qemu
+  if fex_wanted ;then
+    emulator=fex
+    if [ ! -f "$VDESKTOP_QEMU_FOLDER/fex/fex-fix.so" ];then
+      read -p "Vdesktop needs FEX to run this system. Download it to $VDESKTOP_QEMU_FOLDER/fex? It will not be installed. [Y/n] " answer
+      [ "$answer" == n ] && error "Goodbye!"
+      download_fex || { warning "Failed to download FEX. Using qemu instead, which is slower."; emulator=qemu; }
+    elif [ "$DIRECTORY/fex-fix.c" -nt "$VDESKTOP_QEMU_FOLDER/fex/fex-fix.so" ];then #after an update of vdesktop
+      compile_fex_fix "$VDESKTOP_QEMU_FOLDER/fex" || warning "Failed to compile $DIRECTORY/fex-fix.c. Using the old one."
+    fi
+  fi
+  if ! find_qemu $arch >/dev/null ;then
+    read -p "Vdesktop needs qemu to run this system. Download it to $VDESKTOP_QEMU_FOLDER? It will not be installed. [Y/n] " answer
+    [ "$answer" == n ] && error "Goodbye!"
+    download_qemu || error "Failed to download qemu. You can put a static qemu-$arch, version 10 or newer, into $VDESKTOP_QEMU_FOLDER yourself."
+  fi
+  #if not even this works, the image is broken
+  [ "$emulate" == yes ] || "$(find_qemu $arch)" -L "$MOUNTPOINT" "$MOUNTPOINT/bin/true" || error "The programs of this system do not run with qemu either. The image may be damaged."
+  emulate=yes
+  #32-bit programs in qemu can see a full folder as empty: ext4 numbers the files in it with 64 bits, and older programs give up on that. Without its settings, fontconfig then picks ugly fonts
+  #overlayfs uses small numbers for folders that are in more than one layer. So add a layer below all others that has every folder, but nothing in it. (does not help for folders that are created later)
+  if [ $emulator == qemu ] && [[ "$arch" =~ ^(arm|i386)$ ]];then
+    sudo mkdir "$rundir/folders"
+    (cd "$rundir/lower" && sudo find . -xdev -type d -print0) | (cd "$rundir/folders" && sudo xargs -0 mkdir -p) || error "Failed to make a list of the folders in $original"
+    layers+=":$rundir/folders"
+    sudo umount "$MOUNTPOINT" && mount_layers || error "Failed to combine $original with the change list in $changes"
+  fi
+  sudo modprobe binfmt_misc 2>/dev/null
+  if [ $emulator == fex ];then
+    warning "This system is made for $arch processors and runs with FEX. Expect it to be 2 to 4 times slower, without graphics acceleration."
   else
-    source "$3"
+    warning "This system is made for $arch processors and runs with qemu. Expect it to be 5 to 13 times slower, without graphics acceleration."
   fi
+  VDESKTOP_ENABLE_GPU=no #the emulators do not know the graphics processor
 fi
 
-#All config options
-BOOT_MODE="${2-${VDESKTOP_BOOT_MODE-${BOOT_MODE-gui}}}"
+flags=(--quiet --directory="$MOUNTPOINT" --machine="$VDESKTOP_MACHINE_NAME" --settings=no
+  --timezone=off --link-journal=no #leave the guest's own timezone and log alone
+  --resolv-conf=off --bind="$rundir/guest:/run/vdesktop"
+  --bind="$rundir/units:/run/systemd/system" #changes to services: weaker than files in the /etc of the guest
+  --bind="$rundir/units-control:/run/systemd/system.control" #and stronger than those
+  --bind="$rundir/units-user:/run/systemd/user" #services of the users
+  --system-call-filter="adjtimex clock_adjtime clock_adjtime64 init_module finit_module add_key request_key keyctl bpf" #let the guest see that the clock is synchronized. Without CAP_SYS_TIME it cannot change it. The others are for syscall-helper
+  --bind=/dev/fuse --property="DeviceAllow=/dev/fuse rwm")
 
-if [[ "$BOOT_MODE" == *-login ]];then
-  fixedbootmode="$(echo "$BOOT_MODE" | tr '-' '\n' | head -n1)"
-  error "This flag is deprecated: $BOOT_MODE.
-Next time, use "\'"gui"\'" or "\'"cli"\'", and to enable/disable autologin, change the AUTO_LOGIN variable to yes or no in the .env file.
-
-Or you could set this variable temporarily in the terminal:
-VDESKTOP_AUTO_LOGIN=no $0 $1 $fixedbootmode $3"
-fi
-
-UMOUNT_ON_EXIT="${VDESKTOP_UMOUNT_ON_EXIT-${UMOUNT_ON_EXIT-yes}}"
-USERNAME="${VDESKTOP_USERNAME-${USERNAME-pi}}"
-PASSWORD="${VDESKTOP_PASSWORD-${PASSWORD-raspberry}}"
-AUTO_LOGIN="${VDESKTOP_AUTO_LOGIN-${AUTO_LOGIN-yes}}"
-MOUNTPOINT="${VDESKTOP_MOUNTPOINT-${MOUNTPOINT-/media/pi/vdesktop}}" # if .img file or block device, this is default mount point
-ENABLE_ROOTMOUNT="${VDESKTOP_ENABLE_ROOTMOUNT-${ENABLE_ROOTMOUNT-yes}}"
-
-#enable virgl default setting depends on gui mode
-if [ "$BOOT_MODE" == "gui" ];then
-  ENABLE_VIRGL="${VDESKTOP_ENABLE_VIRGL-${ENABLE_VIRGL-yes}}" 
+#the guest looks here to find out which raspberry pi it is running on
+if [ ! -z "$drive" ] && [ "$arch" == aarch64 ] && [ ! -d /sys/firmware/efi ];then
+  #installers for arm64 only know computers with UEFI
+  sudo mkdir -p "$rundir/firmware/efi" "$rundir/firmware/devicetree"
+  flags+=(--bind-ro="$rundir/firmware:/sys/firmware" --bind-ro=/sys/firmware/devicetree)
 else
-  ENABLE_VIRGL="${VDESKTOP_ENABLE_VIRGL-${ENABLE_VIRGL-no}}"
+  flags+=(--bind-ro=/sys/firmware)
+fi
+#the guest cannot open the drives of this computer, but it would see their names here, and offer them in programs like Raspberry Pi Imager. drive_start adds the virtual drive
+sudo mkdir "$rundir/block" "$rundir/class-block"
+#the kernel has only one list of AppArmor profiles, the one of this computer. A service of the guest would get the rules that belong to the same program here, so tell the guest that AppArmor is off
+if [ -e /sys/module/apparmor/parameters/enabled ];then
+  echo N | guest_file apparmor
+  flags+=(--bind-ro="$rundir/apparmor:/sys/module/apparmor/parameters/enabled")
 fi
 
-LOCAL_BINARIES="${VDESKTOP_LOCAL_BINARIES-${LOCAL_BINARIES-yes}}"
-NSPAWN_FLAGS="${VDESKTOP_NSPAWN_FLAGS-${NSPAWN_FLAGS}}"
+flags+=(--bind-ro="$rundir/block:/sys/block" --bind-ro="$rundir/class-block:/sys/class/block")
+[ -z "$drive" ] || drive_start
 
-echo "Current config:
-VDESKTOP_BOOT_MODE: $BOOT_MODE
-VDESKTOP_UMOUNT_ON_EXIT: $UMOUNT_ON_EXIT
-VDESKTOP_USERNAME: $USERNAME
-VDESKTOP_PASSWORD: $PASSWORD
-VDESKTOP_AUTO_LOGIN: $AUTO_LOGIN
-VDESKTOP_MOUNTPOINT: $MOUNTPOINT
-VDESKTOP_ENABLE_ROOTMOUNT: $ENABLE_ROOTMOUNT
-VDESKTOP_ENABLE_VIRGL: $ENABLE_VIRGL
-VDESKTOP_LOCAL_BINARIES: $LOCAL_BINARIES
-VDESKTOP_NSPAWN_FLAGS: $NSPAWN_FLAGS
-"
-
-#ensure mountpoint exists
-mkdir -p "${MOUNTPOINT}" &>/dev/null
-umount -fl "${MOUNTPOINT}" &>/dev/null
-
-if ! systemctl | grep -q '\-\.mount' ;then
-  # if user accidentally shutdown the host while guest was running, systemd masks "-.mount" by default. 
-  # This ensures -.mount is not masked, though it usually takes a reboot to see any effect.
-  systemctl unmask -- -.mount
-  error "Your system appears to have the -.mount service masked.\nVdesktop has tried to fix this for you.\n\nPlease reboot."
-fi
-
-#message from botspot
-echo -e "$(wget -qO- https://raw.githubusercontent.com/Botspot/vdesktop-message/master/message-text)"
-
-# IMG FILE
-if [[ "$1" == *".img" ]] && [ -f "$1" ]; then
-  echo "Given $1, running in disk image mode."
-  LOOP="$(losetup -fP --show $1)"
-  echo -e "Here"\'"s the loop device for it: $LOOP"
-  mount -o rw "${LOOP}p2" "${MOUNTPOINT}"
-  mount -o rw "${LOOP}p1" "${MOUNTPOINT}/boot"
-  
-# BLOCK DEVICE
-elif [ -b "$1" ]; then
-  if [ -z "$(lsblk -no PATH | grep "$1")" ];then
-    error "$1 not found!"
+starter=(--boot)
+if [ "$emulate" == yes ];then
+  #the kernel only gives a guest its own list of emulators if it has its own user namespace. Installers get another kind, because syscall-helper was made for that one
+  [ -z "$drive" ] && own_namespaces=yes && mask_unit sys-fs-fuse-connections.mount || flags+=(--private-users=identity)
+  #it has its own network cards, so let its device manager take care of those. See guest/start-emulated
+  if [ "$own_namespaces" == yes ];then
+    sudo touch "$rundir/guest/own-network"
+    printf '[Unit]\nConditionPathIsReadWrite=\n' | guest_file units/systemd-udevd.service.d/vdesktop.conf
   fi
-  echo "Given $1, running in external storage device mode."
-  if [[ "$1" == *[1-9] ]]; then
-    # partition number specified, so do nothing
+  emulation_prepare
+fi
+[ "$emulate" == yes ] || [[ "$VDESKTOP_NSPAWN_FLAGS" == *--private-users* ]] && user_namespace=yes
+if ! uses_systemd ;then
+  sudo touch "$rundir/guest/plain-init" #start-emulated looks for this too
+  launcher+=(env SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1) #without systemd, systemd-nspawn takes the guest for a very old one, and tries to give it the first version of cgroups
+  [ "$emulate" == yes ] || starter=(/run/vdesktop/start-plain)
+fi
+
+#a serial number of its own for every change list. With the real one, Raspberry Pi Connect takes the guest for this computer, and signing in there signs out this one
+if [ -f /sys/firmware/devicetree/base/serial-number ];then
+  serial="$(tr -d '\0' < /sys/firmware/devicetree/base/serial-number)"
+  guest_serial="$(echo "$serial $changes_dir/$VDESKTOP_CHANGES" | md5sum | head -c 16)"
+  printf '%s\0' "$guest_serial" | guest_file serial-number
+  flags+=(--bind-ro="$rundir/serial-number:/sys/firmware/devicetree/base/serial-number")
+  [ "$emulate" == yes ] || sed "s/^\(Serial.*: \).*/\1$guest_serial/" /proc/cpuinfo | if [ "$arch" == arm ] && ! grep -q ^Hardware /proc/cpuinfo ;then
+  #the 32-bit kernel for the raspberry pi has one more line, which 32-bit systems look for
+  sed 's/^Revision.*/Hardware\t: BCM2835\n&/'
+else
+  cat
+fi | guest_file guest/cpuinfo
+fi
+#systemd-nspawn refuses to put something over a file in /proc, so the guest does it
+if [ -f "$rundir/guest/cpuinfo" ];then
+  echo "[Unit]
+DefaultDependencies=no
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/mount --bind /run/vdesktop/cpuinfo /proc/cpuinfo" | guest_file units/vdesktop-cpuinfo.service sysinit.target
+fi
+
+#at the first boot, systemd enables every service that is on by default, like the VNC servers of raspberry pi os. On most real computers that fails: the kernel starts with a read-only root folder, unless its options have the word rw
+#do it like that here too: folders in a container can be written to from the beginning, so protect the one with the services until a real system would make its drive writable
+kernel_options="$(sudo cat "$MOUNTPOINT"/boot/{,firmware/}cmdline.txt "$MOUNTPOINT"/boot/{grub,grub2}/grub.cfg "$MOUNTPOINT"/boot/{extlinux/extlinux.conf,loader/entries/*.conf,efi/loader/entries/*.conf} "$MOUNTPOINT"/etc/kernel/cmdline 2>/dev/null | grep -v '^ *#' | grep 'root=')"
+if [ -z "$drive" ] && [ -z "$squashfs" ] && [ ! -z "$kernel_options" ] && ! grep -qw rw <<< "$kernel_options" && [ -d "$MOUNTPOINT/etc/systemd" ] && ( [ ! -e "$MOUNTPOINT/etc/machine-id" ] || grep -qx uninitialized "$MOUNTPOINT/etc/machine-id" );then
+  flags+=(--bind-ro="$MOUNTPOINT/etc/systemd:/etc/systemd")
+  echo "[Unit]
+DefaultDependencies=no
+Before=local-fs-pre.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/umount -l /etc/systemd" | guest_file units/vdesktop-writable.service sysinit.target
+fi
+
+#log in on the terminal. Files in /run/systemd/system change the services of the guest without touching its disk
+echo "[Service]
+ExecStart=
+ExecStart=-/run/vdesktop/console-login" | guest_file units/console-getty.service.d/vdesktop.conf
+#lightdm forgets to stop if that happens while it starts the X server, like when the first boot expands the drive and then reboots. Do not wait 90 seconds for it
+#wait for the ssh keys of the first boot: that job reloads systemd, and on buster a desktop that starts in the same moment loses its session
+echo "[Unit]
+After=regenerate_ssh_host_keys.service
+[Service]
+Environment=XDG_CONFIG_DIRS=/run/vdesktop/xdg:/etc/xdg
+TimeoutStopSec=10
+ExecStartPre=/run/vdesktop/display-prepare" | guest_file units/lightdm.service.d/vdesktop.conf
+
+#installation discs create their user at every start. Let them do it in a container too
+if mountpoint -q "$rundir/disc" ;then
+  flags+=(--bind-ro="$rundir/disc:/run/live/medium")
+  #the system on the disc, where live-boot mounts it on a real computer. The second folder is for older versions of it
+  #not the disc itself: Tails would look for its drive, not find it, and shut down because the USB stick was pulled out
+  for folder in /run/live $([ -d "$MOUNTPOINT/lib/live/mount" ] && echo /lib/live/mount) ;do
+    flags+=(--bind-ro="$rundir/lower:$folder/rootfs/$(basename "$squashfs")")
+  done
+  #debian: a normal service, which wants to see boot=live on the command line of the kernel. Skip what is slow or for real hardware
+  #the boot menu of the disc can have settings for it, like noautologin
+  echo "[Unit]
+ConditionKernelCommandLine=
+[Service]
+Environment=\"LIVE_CONFIG_CMDLINE=${live_options:-boot=live } nocomponents=hostname,tzdata,keyboard-configuration,xserver-xorg,broadcom-sta${VDESKTOP_USERNAME:+ username=$VDESKTOP_USERNAME}\"" | guest_file units/live-config.service.d/vdesktop.conf
+  #for the automatic login in the terminal (see guest/console-login)
+  echo "${live_options:-boot=live }" | guest_file guest/kernel-options
+  #systems for tv boxes (libreelec, lakka) have such a file on the boot partition, and expect that one here. Their other partition is for /storage, which belongs to the change list like everything else
+  if [ -d "$MOUNTPOINT/flash" ];then #libreelec, lakka
+    flags+=(--bind-ro="$rundir/disc:/flash")
+    #this is another drive there. The guest puts overlays on it, which does not work on top of the one of vdesktop, so give it the folder with the changes directly
+    sudo mkdir -p "$changes/upper/storage"
+    flags+=(--bind="$changes/upper/storage:/storage")
+  fi
+  #systems for games (batocera, recalbox): their settings are on the boot partition, and can say who takes care of the folder for games. Without that, it would be in RAM and lost after a reboot
+  for file in "$rundir"/disc/*-boot.conf ;do
+    for folder in /userdata /recalbox/share ;do
+      [ -d "$MOUNTPOINT$folder" ] && break
+    done
+    [ -f "$file" ] && [ -d "$MOUNTPOINT$folder" ] || continue
+    #another drive there, and recalbox makes everything else read-only
+    sudo mkdir -p "$changes/upper$folder"
+    flags+=(--bind="$changes/upper$folder:$folder")
+    [ ! -s "$MOUNTPOINT/boot/${file##*/}" ] || continue
+    sudo cp "$rundir"/disc/*.{conf,txt} "$MOUNTPOINT/boot/" 2>/dev/null
+    printf "\n#from vdesktop: the folder below the RAM disk is a lasting one\nsharedevice=NETWORK\nsharenetwork_cmd1=umount $folder\n" | cat <(sed '/^ *sharedevice=/d' "$file") - | sudo tee "$MOUNTPOINT/boot/${file##*/}" >/dev/null
+  done
+  #ubuntu
+  [ -d "$rundir/disc/casper" ] && flags+=(--bind-ro="$rundir/disc:/cdrom")
+  echo "[Unit]
+ConditionPathExists=/usr/share/initramfs-tools/scripts/casper-bottom
+After=systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=systemd-user-sessions.service display-manager.service console-getty.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+PrivateMounts=yes
+TimeoutStartSec=2min
+ExecStart=/run/vdesktop/casper-user" | guest_file units/vdesktop-casper-user.service multi-user.target
+fi
+
+#docker, containerd and podman put overlays on their folders, which does not work on top of the one of vdesktop. So give the guest the folder with the changes directly
+if [ "$emulate" != yes ] && [ -d "$MOUNTPOINT/var/lib" ];then
+  for folder in "${container_folders[@]}" ;do
+    if [ ! -d "$MOUNTPOINT$folder" ];then
+      sudo mkdir -m 711 "$MOUNTPOINT$folder"
+      module_folders+=("$MOUNTPOINT$folder") #removed after the shutdown if nothing is in there
+      remember module_folders
+    elif [ ! -d "$changes/upper$folder" ];then
+      #from now on only the change list counts, so it needs everything that is in there
+      sudo mkdir -p "$changes/upper${folder%/*}"
+      while read -r -d : layer ;do
+        [ -d "$layer$folder" ] || continue
+        [ -z "$(sudo ls -A "$layer$folder")" ] || status "Copying $folder to the change list"
+        sudo cp -a "$layer$folder" "$changes/upper${folder%/*}/" || error "Failed to copy $folder to the change list"
+        break
+      done <<< "$layers:"
+    fi
+    [ -d "$changes/upper$folder" ] && flags+=(--bind="$changes/upper$folder:$folder")
+  done
+fi
+#the programs of ostree look for all versions of the system here
+if mountpoint -q "$rundir/sysroot" ;then
+  sudo touch "$rundir/ostree-booted"
+  flags+=(--bind-ro="$rundir/sysroot:/sysroot" --bind-ro="$rundir/ostree-booted:/run/ostree-booted")
+fi
+
+#the same for the other partitions of such systems
+while read -r _ folder ;do
+  [ ! -z "$folder" ] && [ -d "$changes/upper$folder" ] || continue
+  flags+=(--bind="$changes/upper$folder:$folder")
+  #such systems have two copies of themselves, and find out from the kernel options which one is running
+  [ -f "$changes/upper$folder/cmdline.txt" ] && guest_file guest/kernel-options < "$changes/upper$folder/cmdline.txt"
+done <<< "$(mount_units)"
+if [ ! -z "$(mount_units)" ];then
+  [ ! -f "$rundir/guest/kernel-options" ] || echo "[Unit]
+DefaultDependencies=no
+Before=sysinit.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/mount --bind /run/vdesktop/kernel-options /proc/cmdline" | guest_file units/vdesktop-cmdline.service sysinit.target
+  #their update service only starts if all partitions have a name. These are empty files: updates of the system itself cannot work without the real drive
+  sudo mkdir -p "$rundir/disk/by-partlabel"
+  lsblk -nro PARTLABEL "$(lsblk -nrpo PKNAME "$root_partition" | head -n1)" | grep . | sudo xargs -I{} touch "$rundir/disk/by-partlabel/{}"
+  flags+=(--bind="$rundir/disk:/dev/disk")
+fi
+
+#other discs create their user in the initramfs, which does not run here. If it was made with dracut, those are small scripts, so let the guest run them. See guest/disc-hooks
+if [ ! -z "$squashfs" ] && compgen -G "$MOUNTPOINT/usr/lib/dracut/modules.d/*live*" >/dev/null ;then
+  initrd="$(sudo find "$rundir/disc" -maxdepth 5 -type f -name 'initr*' -size +5M | head -n1)"
+  folder="$(mktemp -d /var/tmp/vdesktop-initrd.XXXXXX)"
+  command -v unmkinitramfs >/dev/null || install_packages initramfs-tools-core
+  if [ -z "$initrd" ] || ! sudo unmkinitramfs "$initrd" "$folder" 2>/dev/null ;then
+    warning "This disc creates its user in the initramfs, but that could not be unpacked. You may not be able to log in."
+  else
+    sudo mkdir "$rundir/guest/hooks"
+    #those that do something to the new system, but not to its drives
+    sudo find "$folder" -path '*/hooks/pre-pivot/*.sh' -exec grep -l NEWROOT {} + | grep -vE 'mount|overlay|updates|mdraid' | xargs -r -d '\n' sudo cp -t "$rundir/guest/hooks"
+  fi
+  sudo rm -rf "$folder"
+fi
+
+#replace login managers that cannot work without a real screen. (lightdm can)
+display_unit="$(basename "$(readlink "$MOUNTPOINT/etc/systemd/system/display-manager.service")")"
+display_manager="$display_unit"
+#opensuse has one service for all of them, and chooses here
+[ -L "$MOUNTPOINT/etc/alternatives/default-displaymanager" ] && display_manager="$(basename "$(readlink "$MOUNTPOINT/etc/alternatives/default-displaymanager")").service"
+if [ ! -z "$display_manager" ] && [ "$display_manager" != "${TEST_IGNORE_LIGHTDM:-lightdm.service}" ];then
+  #some login managers conflict with the login on the first virtual terminal, which does not exist here. systemd would start neither of them
+  mask_unit getty@tty1.service
+  flags+=(--capability=CAP_IPC_LOCK) #greetd refuses to start if it cannot keep passwords out of the swap
+  echo "[Unit]
+After=regenerate_ssh_host_keys.service
+[Service]
+Type=simple
+KillMode=control-group
+User=root
+PAMName=
+TTYPath=
+StandardInput=null
+StandardOutput=journal
+ExecStartPre=
+ExecStart=
+ExecStartPost=
+ExecStop=
+ExecStopPost=-systemctl stop vdesktop-session
+ExecStart=/run/vdesktop/session-start
+Restart=no" | guest_file "units-control/$display_unit.d/vdesktop.conf"
+  if [[ "$display_manager" =~ ^(sddm|plasmalogin|gdm3?)\.service$ ]];then
+    echo "[Service]
+ExecStartPre=+/run/vdesktop/seat-prepare" | guest_file units-control/systemd-logind.service.d/vdesktop.conf
+  fi
+fi
+
+#display managers ask logind for a session on virtual terminal 7. Containers have none, so logind refuses, and the desktop misses its XDG_RUNTIME_DIR
+#pam_env.conf can change the number to 0, which means none. (removing the variable does not work: pam_env runs twice and fails the second time)
+for file in {/etc,/usr/etc}/security/pam_env.conf ;do
+  [ -f "$MOUNTPOINT$file" ] || continue
+  (cat "$MOUNTPOINT$file"; echo -e "\nXDG_VTNR DEFAULT=0") | guest_file pam_env.conf
+  flags+=(--bind-ro="$rundir/pam_env.conf:$file")
+  break
+done
+#arch reads pam_env.conf only after asking logind, so read it before that too
+for file in $(cd "$MOUNTPOINT" && grep -lsE '^-?session.*pam_(systemd|elogind)\.so' etc/pam.d/* usr/lib/pam.d/*) ;do
+  [ -L "$MOUNTPOINT/$file" ] && continue #what it points to is in the list too
+  sed -n '/^-\?session.*pam_\(systemd\|elogind\)\.so/,$p' "$MOUNTPOINT/$file" | grep -qE '^session.*pam_env\.so' || continue
+  sed '0,/^-\?session.*pam_\(systemd\|elogind\)\.so/s//session optional pam_env.so\n&/' "$MOUNTPOINT/$file" | guest_file "pam-${file//\//-}"
+  flags+=(--bind-ro="$rundir/pam-${file//\//-}:/$file")
+done
+
+#ubuntu's installation discs read the whole disc at every boot to look for damage. From the web, that would download all of it
+[ -z "$netboot_pid" ] || mask_unit casper-md5check.service
+#services that only make sense on real hardware, that would wait for a network card that belongs to the host, or that are not allowed to do their job in a container
+#masking them is also what makes D-Bus say no right away. Otherwise desktops wait 25 seconds for each of bluetooth and rtkit
+for unit in NetworkManager-wait-online.service systemd-networkd-wait-online.service nftables.service systemd-remount-fs.service rpi-eeprom-update.service rpi-resize.service hciuart.service \
+  bluetooth.service rtkit-daemon.service triggerhappy.service triggerhappy.socket dphys-swapfile.service ;do
+  mask_unit "$unit"
+done
+#the same for bluetooth headphones. Sometimes it hangs when it should stop, and then shutting down takes 90 seconds
+sudo ln -s /dev/null "$rundir/units-user/mpris-proxy.service"
+
+#the guest may be too old to know this terminal, and then dialogs refuse to start. Nearly every terminal understands xterm-256color
+[ -z "$(ls -d "$MOUNTPOINT"/{usr/share,usr/lib,lib,etc}/terminfo/"${TERM::1}/$TERM" 2>/dev/null)" ] && export TERM=xterm-256color
+
+#first-run dialogs like userconfig.service (raspberry pi os lite) want a virtual terminal, which containers do not have. Let them use the terminal of vdesktop, before the login
+for unit in $(grep -lsE '^TTYPath=/dev/tty[0-9]' "$MOUNTPOINT"/lib/systemd/system/*.service "$MOUNTPOINT"/etc/systemd/system/*.service) ;do
+  grep -q '^Type=oneshot' "$unit" || continue
+  unit="$(basename "$unit")"
+  echo "[Unit]
+Before=console-getty.service
+[Service]
+TTYPath=/dev/console
+TTYVHangup=no
+TTYVTDisallocate=no
+Environment=TERM=$TERM PATH=/run/vdesktop/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" | guest_file "units/$unit.d/vdesktop.conf"
+done
+
+#guest/bin/vcgencmd is only for desktops that ask it for the size of the memory
+grep -qs 'vcgencmd get_config total_mem' "$MOUNTPOINT/usr/bin/startlxde-pi" || sudo rm -f "$rundir/guest/bin/vcgencmd"
+
+#a .path unit starts its service again and again until that is running. If the service refuses to run in a container, this keeps older systemd versions
+#so busy that they never finish booting. (acpid.path on bullseye. https://github.com/systemd/systemd/issues/17686)
+for path_unit in "$MOUNTPOINT"/lib/systemd/system/*.path ;do
+  grep -qs '^ConditionVirtualization=!' "${path_unit%.path}.service" && mask_unit "$(basename "$path_unit")"
+done
+
+#programs for newer arm64 processors. An installer might copy the setting to the new system, where the library is missing. 32-bit programs would complain about it every time
+if [ "$VDESKTOP_NEWER_ARM" == yes ] && [ "$arch" == aarch64 ] && [ "$emulate" != yes ] && [ -z "$drive" ] && lacks_newer_arm && ! ls "$MOUNTPOINT"/{usr/lib,lib}/ld-linux-armhf.so.3 &>/dev/null ;then
+  if add_library newer-arm -fno-stack-protector -Wl,-z,initfirst ;then
+    (cat "$MOUNTPOINT/etc/ld.so.preload" 2>/dev/null; echo /run/vdesktop/newer-arm.so) | guest_file ld.so.preload
+    flags+=(--bind-ro="$rundir/ld.so.preload:/etc/ld.so.preload")
+  else
+    warning "Failed to compile newer-arm.c. Programs for processors newer than yours will crash."
+  fi
+fi
+
+#modprobe looks here for the modules of the kernel that is running, and succeeds if a module is loaded already. syscall-helper loads some of the others
+#FEX tells programs about another kernel version
+if [ "$VDESKTOP_ENABLE_NETWORK" == yes ] && [ -d "/lib/modules/$(uname -r)" ] && [ -d "$MOUNTPOINT/usr/lib/modules" ];then
+  syscall_flags+=(--modules)
+  for file in "$(uname -r)" $([ "$emulator" == fex ] && echo 6.11.0) ;do
+    [ -e "$MOUNTPOINT/usr/lib/modules/$file" ] && continue
+    flags+=(--bind-ro="/lib/modules/$(uname -r):/usr/lib/modules/$file")
+    module_folders+=("$MOUNTPOINT/usr/lib/modules/$file")
+    remember module_folders
+  done
+fi
+
+#sandboxes like flatpak only get their own /proc if the guest has a complete one somewhere, and systemd-nspawn covers parts of it. Only root can enter this folder
+[ "$user_namespace" == yes ] || echo "[Unit]
+DefaultDependencies=no
+Before=sysinit.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/mkdir -m 700 /run/vdesktop-private
+ExecStart=/bin/mkdir /run/vdesktop-private/proc
+ExecStart=/bin/mount -t proc proc /run/vdesktop-private/proc" | guest_file units/vdesktop-proc.service sysinit.target
+
+#guest/start-emulated does this for guests with a user namespace
+if [ "$VDESKTOP_ENABLE_NETWORK" == yes ] && [ "$user_namespace" != yes ];then
+  #systemd-nspawn protects the settings of the network, because it does not know that this network belongs to the guest. Firewalls, VPNs and "ip netns" need them
+  echo "[Unit]
+DefaultDependencies=no
+Before=systemd-sysctl.service sysinit.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/mount --bind /proc/sys/net /proc/sys/net
+ExecStart=/bin/mount -o remount,bind,rw /proc/sys/net" | guest_file units/vdesktop-network.service sysinit.target
+  #a real udev would get the news about the hardware of this computer, so there is none. Not in /usr/bin, or else updates of udev fail
+  if [ ! -e "$MOUNTPOINT/usr/local/bin/udevadm" ];then
+    flags+=(--bind-ro="$DIRECTORY/guest/udevadm:/usr/local/bin/udevadm")
+    empty_files+=("$MOUNTPOINT/usr/local/bin/udevadm")
+    remember empty_files
+  fi
+fi
+
+launcher+=("$DIRECTORY/syscall-helper" "${syscall_flags[@]}")
+
+[ "$own_namespaces" == yes ] && namespaces_start
+if [ "$VDESKTOP_ENABLE_NETWORK" == yes ];then
+  network_start
+  #start systemd-nspawn inside of the new network. (its flag for this, --network-namespace-path, leaves the network cards of the host visible in /sys)
+  [ "$own_namespaces" == yes ] || launcher+=(nsenter --net="/run/netns/$rundir_name")
+  flags+=(--capability=CAP_NET_ADMIN) #the guest may change its own network, and only that one
+  if [[ "$(readlink "$MOUNTPOINT/etc/resolv.conf")" == */systemd/resolve/* ]];then
+    #systemd-resolved writes this file by itself
+    echo "[Resolve]
+DNS=$(awk '{print $2}' "$rundir/resolv.conf" | tr '\n' ' ')" | guest_file resolved/vdesktop.conf
+    flags+=(--bind-ro="$rundir/resolved:/run/systemd/resolved.conf.d")
+    [ "$emulate" != yes ] || sudo cp "$rundir/resolv.conf" "$rundir/guest/resolv.conf" #see start-emulated
+  #a system with a fixed network has its own choice of name servers too, even if that is none: with another one, Whonix would look up names without Tor. 10.0.2.3 only exists in qemu
+  elif [ ! -z "$(fixed_network)" ] && [[ "$(readlink "$MOUNTPOINT/etc/resolv.conf")" != /* ]] && [ -s "$MOUNTPOINT/etc/resolv.conf" ] && ! grep -q '^nameserver 10\.0\.2\.3$' "$MOUNTPOINT/etc/resolv.conf" ;then
     true
   else
-    # partition number not specified
-    # check if partition 2 exists
-    if [ -b "${1}2" ]; then 
-      echo -e "Partiton 2 exists."
-      partnum=2
-
-      # try partition 1
-    elif [ -b "${1}1" ]; then 
-      echo -e "Partition 2 does not exist. Vdesktop will attempt to boot partition 1." | fold -s
-      partnum=1
-    else
-      # neither 1 nor 2 exist
-      error "Could not detect any partitions!"
-    fi
+    #in some systems this is a link to a file that they make at every start. Those get their own copy to write to
+    sudo cp "$rundir/resolv.conf" "$rundir/resolv.conf.guest"
+    [[ "$(readlink "$MOUNTPOINT/etc/resolv.conf")" == /run/* ]] && flags+=(--bind="$rundir/resolv.conf.guest:/etc/resolv.conf") || flags+=(--bind-ro="$rundir/resolv.conf:/etc/resolv.conf")
   fi
-  rootdev=$(echo -e "$(findmnt / -fnr)" | awk '{print $2}') # Which block device is mounted to  filesystem root
+else
+  flags+=(--private-network)
+fi
+
+#systemd-nspawn may not clear the login number from in there, and may only move the root folder if it was mounted in there
+[ "$own_namespaces" == yes ] && launcher+=(sh -c 'echo 4294967295 > /proc/self/loginuid
+  pid="$1" root="$2"
+  shift 2
+  exec nsenter --user="/proc/$pid/ns/user" --net="/proc/$pid/ns/net" --mount="/proc/$pid/ns/mnt" sh -c '"'"'errors="$(mount --rbind "$0" "$0" 2>&1)" || { echo "$errors" >&2; exit 1; }; exec "$@"'"'"' "$root" "$@"' sh "$namespaces_pid" "$MOUNTPOINT")
+
+if [ "$mode" == gui ];then
+  #if a desktop finds a GPU that it cannot use, it stays black. Without one, it uses the CPU
+  render_nodes=()
+  for render_node in /dev/dri/renderD* ;do
+    [ -e "$render_node" ] && [ "$(basename "$(readlink "/sys/class/drm/$(basename "$render_node")/device/driver")")" != nvidia ] && render_nodes+=("$render_node")
+  done
+  if [ "$VDESKTOP_ENABLE_GPU" == yes ] && [ -z "${render_nodes[*]}" ] && [ -e /sys/module/nvidia_drm ] && nvidia_prepare ;then
+    render_nodes=(/dev/dri/renderD*)
+  fi
+  if [ "$VDESKTOP_ENABLE_GPU" == yes ] && [ -z "${render_nodes[*]}" ];then
+    no_gpu_reason="${no_gpu_reason:-this computer has no graphics processor that guests can use}"
+    warning "The guest will draw with the CPU, because $no_gpu_reason."
+    VDESKTOP_ENABLE_GPU=no
+  elif [ "$emulate" == yes ];then
+    no_gpu_reason="emulated programs cannot use the graphics processor"
+  fi
   
-  # finally mount the block device
-  umount -l "$1${partnum}" &>/dev/null
-  mount "$1${partnum}" "${MOUNTPOINT}" -o suid
-  echo -n "Mounting $1${partnum} to ${MOUNTPOINT}"
-  if [ $partnum -eq 2 ]; then #mount partition 1 at boot in guest
-    umount "${1}1" &>/dev/null
-    mount "${1}1" "${MOUNTPOINT}/boot" -o suid
-    echo ", and mounting ${1}1 to ${MOUNTPOINT}/boot."
+  sudo touch "$rundir/guest/window-closed" "$rundir/guest/screen-size"
+  sudo chmod 666 "$rundir/guest/window-closed" "$rundir/guest/screen-size"
+  relay_socket="$XDG_RUNTIME_DIR/$rundir_name-window.sock"
+  remember relay_socket
+  rm -f "$relay_socket"
+  if [ ! -z "$host_wayland" ];then
+    #window-relay owns the window, so it stays open during a logout or a reboot. It also knows if the user closed it. Its socket is in a folder that no other user of the host can reach
+    "$DIRECTORY/window-relay" "$relay_socket" "$host_wayland" "$VDESKTOP_MACHINE_NAME" "$rundir/guest/window-closed" "$VDESKTOP_SCREEN_SIZE" &>"$rundir/log/window-relay.log" &
+    for i in {1..50} ;do
+      [ -S "$relay_socket" ] && break
+      sleep 0.1
+    done
+    [ -S "$relay_socket" ] || error "Failed to connect the guest to your desktop:\n$(cat "$rundir/log/window-relay.log")"
+    sudo touch "$rundir/guest/wayland.sock"
+    flags+=(--bind="$relay_socket:/run/vdesktop/wayland.sock")
   else
-    echo ''
-  fi
-  
-# PREVENT BOOTING ROOT
-elif [ "$1" == "/" ]; then
-  error "You cannot boot from Filesystem Root."
-  
-# DIRECTORY
-elif [ -d "$1" ]; then
-  echo -e "OK, looks like you specified a directory"
-  # mount the specified directory to default location
-  mount --bind "$1" "${MOUNTPOINT}"
-  
-# NOT_FOUND
-else
-  echo "No such file or directory. Check spelling and try again."
-  usage
-fi
-
-# ensure there is no trailing slash
-if [ $MOUNTPOINT == "*/" ]; then
-  MOUNTPOINT="${MOUNTPOINT: :-1}"
-fi
-
-# remount to allow root access. Not necessary in some situations, but it doesn't hurt
-mount -n -o remount,suid,rw "$MOUNTPOINT"
-
-mymachineid="$(cat "/etc/machine-id")"
-vdmachineid="$(cat "${MOUNTPOINT}/etc/machine-id")"
-
-if [ -z "$vdmachineid" ] || [ "$mymachineid" == "$vdmachineid" ];then
-  newmid="$(dbus-uuidgen)"
-  echo "Machine IDs equal. (${mymachineid}) Changing machine id to $newmid"
-  
-  echo "$newmid" > "${MOUNTPOINT}/etc/machine-id"
-  echo "$newmid" > "${MOUNTPOINT}/var/lib/dbus/machine-id"
-fi
-
-echo ""
-
-#check if guest's /bin folder exists
-if [ ! -d "${MOUNTPOINT}/bin" ];then
-  error "img should be mounted, but ${MOUNTPOINT}/bin does not exist!"
-fi
-
-#determine if host is 64 bit or 32 bit userland
-if [ ! -z "$(file "$(readlink -f "/sbin/init")" | grep 64)" ];then
-  arch=64
-  nspawnpath="${DIRECTORY}/systemd-nspawn-64"
-elif [ ! -z "$(file "$(readlink -f "/sbin/init")" | grep 32)" ];then
-  arch=32
-  nspawnpath="${DIRECTORY}/systemd-nspawn-32"
-else
-  error "Failed to detect host OS CPU architecture! Something is very wrong."
-fi
-
-if [ "$VDESKTOP_LOCAL_BINARIES" == 'no' ];then
-  nspawnpath='systemd-nspawn'
-fi
-
-#exit if guest is 64 bit and host is 32 bit
-if [ "$(od -An -t x1 -j 4 -N 1 "${MOUNTPOINT}$(readlink ${MOUNTPOINT}/sbin/init)")" = ' 02' ] && [ "$(uname -m)" == 'armv7l' ];then
-  error "You cannot boot a 64 bit OS without enabling the 64 bit kernel.
-To enable the 64 bit kernel, add 'arm_64bit=1' to /boot/config.txt and then reboot."
-fi
-
-#mount rootmount
-if [ "$ENABLE_ROOTMOUNT" == 'yes' ];then
-  cd "${DIRECTORY}/rootmount"
-  mountfiles="$(find . -type f | cut -c 3- )"
-  cd $HOME
-  #echo "$mountfiles"
-  PREIFS="$IFS"
-  IFS=$'\n'
-  for file in $mountfiles
-  do
-    #check how many containing folders need to be created
-    curdir="$(dirname "${MOUNTPOINT}/${file}")"
-    makedirs=''
-    #run until a parent folder exists that is found
-    while [ ! -d "$curdir" ];do
-      #if current parent dir does not exist, then add to list of dirs to create
-      echo "Current dir is $curdir"
-      makedirs="${curdir}
-${makedirs}"
-      curdir="$(dirname "$curdir")"
-    done
-    
-    #now make those directories, in opposite order
-    PREIFS="$IFS"
-    IFS=$'\n'
-    for dir in $makedirs
-    do
-      mkdir "$dir"
-      echo "Made $dir"
-    done
-    IFS="$PREIFS"
-    
-    madedirs="${madedirs}
-${makedirs}"
-    #remove first and last line
-    #madedirs="$(echo "$madedirs" | head -n -1 | head -n 1)"
-    
-    #create empty file
-    echo '' > "${MOUNTPOINT}/${file}"
-    #mount the real file
-    mount --bind -r "${DIRECTORY}/rootmount/${file}" "${MOUNTPOINT}/${file}"
-    echo -e "\e[2mMounted ${MOUNTPOINT}/${file}\e[0m"
-  done
-  IFS="$PREIFS"
-  
-  
-  #remove empty lines
-  madedirs="$(echo "$madedirs" | sed -r '/^\s*$/d')"
-  if [ ! -z "$madedirs" ];then
-    echo -e "These directories were created to mount files:\n${madedirs}END"
-  fi
-fi
-
-#this code is not executed.
-if false;then
-  #mount every file in /dev
-  PREIFS="$IFS"
-  IFS=$'\n'
-  for file in $(find /dev/* | grep -v ':\|/dev/pts\|/dev/log\|/dev/initctl\|/dev/console\|/dev/ptmx\|/dev/pts\|/dev/pts/ptmx\|/dev/stderr\|/dev/stdout\|/dev/stdin\|/dev/fd\|/dev/tty\|/dev/urandom\|/dev/random\|/dev/full\|/dev/zero\|/dev/char\|/dev/char/5:0\|/dev/char/1:9\|/dev/char/1:8\|/dev/char/1:7\|/dev/char/1:5\|/dev/char/1:3\|/dev/null\|/dev/net\|/dev/mqueue\|/dev/shm' )
-  do
-    NSPAWN_FLAGS="${NSPAWN_FLAGS} --bind=${file} --property="\'"DeviceAllow=${file} rwm"\'""
-    echo "$file"
-  done
-  IFS="$PREIFS"
-fi
-
-# terminate any previous instances of the machine in case it did not exit cleanly
-machinectl terminate vdesktop &>/dev/null
-machinectl poweroff vdesktop &>/dev/null
-
-if [ ! -z "$(machinectl | grep vdesktop)" ];then
-  error "A systemd machine is already running entitled "\'"vdesktop"\'", and it refused to be terminated."
-fi
-
-if [ "$ENABLE_VIRGL" == 'yes' ];then
-  if [ ! -f /usr/local/bin/virgl_test_server ];then
-    echo 'Virgilrenderer server not found, but it'\''s enabled in the config file.'
-    sleep 1
-    echo -n "Compiling virglrenderer in 10 seconds. To cancel, press Ctrl+C before then"
-    for i in {1..10}; do
-      echo -n '.' #display a dot for each second
-      sleep 1
-    done
-    echo ''
-    echo "Compiling virglrenderer now."
-    if [ "$arch" == 32 ];then
-      wget http://ports.ubuntu.com/pool/main/libe/libepoxy/libepoxy0_1.5.4-1_armhf.deb || error "Failed to download libepoxy0_1.5.4-1_armhf.deb!"
-      wget http://ports.ubuntu.com/pool/main/libe/libepoxy/libepoxy-dev_1.5.4-1_armhf.deb || error "Failed to download libepoxy-dev_1.5.4-1_armhf.deb!"
-      sudo apt-get install --allow-downgrades --fix-broken -y ~/libepoxy-dev_1.5.4-1_armhf.deb ~/libepoxy0_1.5.4-1_armhf.deb || error "Failed to install local dependencies!"
-    else
-      sudo apt install -y libepoxy0 libepoxy-dev
+    #X11 host: copy the password of the X server, with ffff to make it valid for any hostname
+    #if it has no password, the file stays empty
+    sudo touch "$rundir/guest/xauthority"
+    xauth nlist "$DISPLAY" | sed 's/^..../ffff/' | sudo xauth -f "$rundir/guest/xauthority" nmerge - 2>/dev/null
+    sudo chmod 644 "$rundir/guest/xauthority"
+    #window-frame does the same as window-relay. Xephyr uses this window too
+    frame_start "$relay_socket" || error "Failed to open a window on your desktop:\n$(cat "$rundir/log/window-frame.log")"
+    grep -qx 'no wlroots' "$rundir/log/window-frame.log" && host_wlroots=no
+    #a VNC server, for example. The guest would draw with the graphics processor, and nobody would see it
+    if [ "$VDESKTOP_ENABLE_GPU" == yes ] && grep -qx 'no gpu' "$rundir/log/window-frame.log" ;then
+      warning "The guest will draw with the CPU, because your X server ($DISPLAY) cannot take pictures from the graphics processor."
+      VDESKTOP_ENABLE_GPU=no
+      no_gpu_reason="your X server cannot take pictures from it"
+      sudo umount "$rundir"/guest/nvidia/*.so* 2>/dev/null
+      sudo rm -rf "$rundir/guest/nvidia" #see session-wrapper
+      [ ! -f "$rundir/nvidia.conf" ] || : | guest_file nvidia.conf
     fi
-    sudo apt install -y meson libdrm-dev cmake libgbm-dev || error "Failed to install dependencies for virglrenderer!"
-    git clone https://gitlab.freedesktop.org/virgl/virglrenderer.git || error "Failed to clone virglrenderer repository!"
-    cd virglrenderer || error "Failed to enter virglrenderer folder!"
-    meson --prefix=/usr/local -Dbuildtype=release build || error "Failed to build!"
-    cd build
-    ninja install || error "Failed to compile and install!"
-    cd $HOME
-    ldconfig
+    host_x_number="$(echo "$DISPLAY" | sed 's/.*:// ; s/\..*//')"
+    sudo touch "$rundir/guest/host-x11.sock"
+    flags+=(--bind="$relay_socket:/run/vdesktop/host-x11.sock")
   fi
-  echo "Launching virgl test server..."
-  sudo -u $USER bash -c "virgl_test_server --use-gles" &
-  virglpid=$!
-  echo "The virgl pid is $virglpid"
-  NSPAWN_FLAGS="${NSPAWN_FLAGS} --bind=/tmp/.virgl_test"
-fi
-
-#5 second delay
-echo "Booting in 5 seconds"
-
-#three patterns - chosen randomly
-random=$(( RANDOM % 3 ))
-if [ $random == 1 ];then
-  chars="▏▎▍▌▋▊▉██▉▊▋▌▍▎▏▏▎▍▌▋▊▉██▉▊▋▌▍▎▏"
-elif [ $random == 2 ];then
-  chars="▁▂▃▄▅▆▇██▇▆▅▄▃▂▁▁▂▃▄▅▆▇██▇▆▅▄▃▂▁"
+  #X11 desktops always work, because Xephyr draws them, and gnome can draw with the CPU. But without a GPU, KDE and the labwc of raspberry pi os cannot open a window
+  if [ "$VDESKTOP_ENABLE_GPU" != yes ] && [ ! -e "$MOUNTPOINT/usr/bin/gnome-shell" ] && compgen -G "$MOUNTPOINT/usr/share/wayland-sessions/*.desktop" >/dev/null && ! compgen -G "$MOUNTPOINT/usr/share/xsessions/*.desktop" >/dev/null ;then
+    warning "The window of this guest will probably stay black!
+Reason: it only has Wayland desktops ($(basename -as .desktop "$MOUNTPOINT"/usr/share/wayland-sessions/*.desktop | head -n3 | paste -sd ' ')). Most of them need a graphics processor, and ${no_gpu_reason:-VDESKTOP_ENABLE_GPU is turned off}.
+You can still use its terminal here, or boot it without a desktop: $0 $1 cli"
+  fi
+  #startx, for those who log in as text first. (others than systemd: see start-plain)
+  if uses_systemd && [ -e "$MOUNTPOINT/usr/bin/startx" ] && [ ! -e "$MOUNTPOINT/usr/local/bin/startx" ];then
+    flags+=(--bind-ro="$DIRECTORY/guest/startx:/usr/local/bin/startx")
+    empty_files+=("$MOUNTPOINT/usr/local/bin/startx")
+    remember empty_files
+  fi
+  #linux ignores LD_LIBRARY_PATH and LD_PRELOAD for programs with special rights, but kwin needs them to find the NVIDIA driver of the host. A copy has no special rights. (it only loses a higher priority)
+  while IFS= read -r file ;do
+    sudo install -D -m 755 "$file" "$rundir/guest/desktops/$(basename "$file")"
+  done < <(PATH="$PATH:/usr/sbin" getcap "$MOUNTPOINT"/usr/bin/* 2>/dev/null | sed -n 's/ .*cap_sys_nice.*//p')
+  #a monitor for desktops that cannot open a window. (64-bit only)
+  #for another processor this needs a compiler, so only do it for gnome, which would open a window in the window without it
+  if [ "$arch" == "$(uname -m)" ] || ( [[ "$arch" =~ ^(x86_64|aarch64)$ ]] && [ -e "$MOUNTPOINT/usr/bin/gnome-shell" ] ) ;then
+    add_library fake-screen || warning "Failed to compile fake-screen.c. Desktops that need a real monitor will not work."
+  fi
+  
+  #systems without a login manager can start a program that opens the monitor by itself, like Kodi. (only such programs need libgbm)
+  no_seat=no
+  if [ -z "$display_unit" ] && ( [ -f "$rundir/guest/fake-screen.so" ] || add_library fake-screen ) && [ ! -z "$(ls "$MOUNTPOINT"/usr/lib{,/*,64}/libgbm.so.1 2>/dev/null)" ];then
+    no_seat=yes
+    echo "[Manager]
+DefaultEnvironment=LD_PRELOAD=/run/vdesktop/fake-screen.so VDESKTOP_NO_SEAT=yes" | guest_file no-seat.conf
+    #some look if the keyboard exists before they open it. It is not a real one, see fake-screen.c
+    sudo mkdir "$rundir/input"
+    sudo mknod -m 666 "$rundir/input/event0" c 1 3
+    flags+=(--bind="$rundir/input:/dev/input")
+    flags+=(--bind-ro="$rundir/no-seat.conf:/run/systemd/system.conf.d/vdesktop.conf")
+  fi
+  
+  if [ "$VDESKTOP_ENABLE_GPU" == yes ];then
+    #separate device files for the guest, because the group that may use the originals has another number there
+    #bind the folder, not the files: for a file, systemd-nspawn makes a DeviceAllow rule of its path here, which systemd refuses outside of /dev
+    sudo mkdir "$rundir/dri"
+    for render_node in "${render_nodes[@]}" ;do
+      sudo mknod -m 666 "$rundir/dri/$(basename "$render_node")" c $(stat -c '0x%t 0x%T' "$render_node") || error "Failed to create a graphics device for the guest"
+      flags+=(--property="DeviceAllow=$render_node rw")
+      #programs for wayland find the driver from NVIDIA by the name of the monitor device. This one only has its name: it is the render device again, which cannot control a monitor
+      #so do programs that look for a monitor by themselves
+      [ ! -d "$rundir/guest/nvidia" ] && [ "$no_seat" == no ] || sudo mknod -m 666 "$rundir/dri/$(ls "/sys/class/drm/${render_node##*/}/device/drm" | grep -m1 '^card')" c $(stat -c '0x%t 0x%T' "$render_node")
+    done
+    flags+=(--bind="$rundir/dri:/dev/dri")
+  fi
+  
+  if [ "$VDESKTOP_ENABLE_SOUND" == yes ] && [ -S "$XDG_RUNTIME_DIR/pulse/native" ];then
+    sudo touch "$rundir/guest/pulse.sock"
+    [ ! -z "$PULSE_SINK" ] && sudo sed -i "s/#HOST_SINK/target.object = \"$PULSE_SINK\"/" "$rundir/guest/pipewire-tunnel.conf"
+    flags+=(--bind="$XDG_RUNTIME_DIR/pulse/native:/run/vdesktop/pulse.sock")
+  fi
+  window_watch </dev/null &
+  #sudo reads the keyboard if it can. Then most of what is typed into the console of the guest would get lost
+  [ "$VDESKTOP_ENABLE_CLIPBOARD" == yes ] && clipboard_watch </dev/null &>/dev/null &
 else
-  chars="▖▗▘▙▚▛▜▝▞▟▄▀▌█▐ ▖▗▘▙▚▛▜▝▞▟▄▀▌█▐ "
+  mask_unit "${display_unit:-display-manager.service}"
+  sudo ln -s /usr/lib/systemd/system/multi-user.target "$rundir/units-control/default.target"
 fi
 
-#hide terminal cursor
-tput civis
+#these settings are read by the scripts in guest/
+echo "USERNAME='$VDESKTOP_USERNAME'
+X_DISPLAY='$X_DISPLAY'
+HOST_X_NUMBER='$host_x_number'
+HOST_WLROOTS='$host_wlroots'
+HOST_SINK='$PULSE_SINK'
+ENABLE_NETWORK='$VDESKTOP_ENABLE_NETWORK'
+NO_SEAT='$no_seat'
+TERMINAL='$TERM'
+DISPLAY_MANAGER='$display_manager'" | guest_file guest/config
 
-trap "tput cnorm" EXIT
-
-for i in {1..5}; do
-  for n in {16..1}; do
-    #echo -ne "\r$i$full$chars"
-    b=$((32-n))
-    echo -ne "\r$i${chars:n:16}"
-    sleep 0.06
-  done
-done
-echo -e '\r                  '
-tput cnorm
-
-rm "${MOUNTPOINT}/xready" &>/dev/null
-
-if [ "$BOOT_MODE" == "gui" ]; then
-  #this starts the desktop session inside the guest
-  mount --bind "${DIRECTORY}/profile" "${MOUNTPOINT}/etc/profile"
-  
-  # start Xephyr when an additional instance of lxsession is detected.
-  INITIAL_X_INSTANCES="$(pgrep lxsession | wc -l)"
-  
-  #get screen dimensions to calculate xephyr size
-  screen_width="$(xdpyinfo | grep 'dimensions:' | tr 'x' '\n' | tr ' ' '\n' | sed -n 7p)"
-  screen_height="$(xdpyinfo | grep 'dimensions:' | tr 'x' '\n' | tr ' ' '\n' | sed -n 8p)"
-  "${DIRECTORY}/clipboardsync" &
-  
-  #kill pulseaudio in host for sound to work from guest
-  systemctl --user stop pulseaudio.socket &>/dev/null
-  
-  (while [ ! -f "${MOUNTPOINT}/xready" ];do
-    sleep 1
-  done
-    Xephyr -no-host-grab -title Vdesktop -ac -screen ${screen_width}x$((screen_height-73)) -br -glamor -resizeable -dpi 96 :1 2>/dev/null &
-  ) &
-fi
-
-#change background color while in guest
-printf %b '\e]11;#000040\a'
-
-# kris
-# disable wait for network
-
-#NSPAWN_FLAGS="${NSPAWN_FLAGS} systemd.log_level=debug --inaccessible=/lib/systemd/system/systemd-networkd-wait-online.service --bind-ro=/etc/resolv.conf"
-
-if [ "$AUTO_LOGIN" == "yes" ]; then
-  # boot the guest
-  /usr/bin/expect -c "set timeout -1
-  spawn "\""${DIRECTORY}/nspawn"\"" "\""$nspawnpath"\"" "\""$MOUNTPOINT"\"" "\""$NSPAWN_FLAGS"\""
-  expect -re .*login:
-  send -- ${USERNAME}\r
-  expect -re .*:
-  send -- ${PASSWORD}\r
-  interact ''
-  expect eof
-  "
+if [ -t 0 ];then
+  echo -ne '\e]11;#000040\a' #blue background while the terminal belongs to the guest
+  status "This terminal is now the console of the guest. To leave, run 'sudo poweroff' in it, or press Ctrl+] three times."
 else
-  echo -e "\n\n"
-  # boot the guest
-  "${DIRECTORY}/nspawn" "$nspawnpath" "$MOUNTPOINT" "$NSPAWN_FLAGS"
+  flags+=(--console=read-only)
 fi
+#a program that never stops taking memory must not freeze the host
+sudo "$DIRECTORY/memory-guard" "$VDESKTOP_MACHINE_NAME" $VDESKTOP_MAX_MEMORY </dev/null &
+flags+=(--oom-score-adjust=300)
+(IFS=$' \t\n'; exec sudo "${launcher[@]}" systemd-nspawn "${flags[@]}" $VDESKTOP_NSPAWN_FLAGS "${starter[@]}")
 
-#change background color back to black
-printf %b '\e]11;#000000\a'
-
-echo -e ""
-killall clipboardsync &>/dev/null
-killall Xephyr &>/dev/null
-
-if [ "$UMOUNT_ON_EXIT" != 'yes' ];then
-  echo -e "The machine has exited, but you can still access its filesystem. Press Ctrl+C to unmount ${MOUNTPOINT}"
-  sleep infinity
+if [ ! -z "$drive" ];then
+  remember_image "$drive" main
+  status "If the installation is complete, start the new system with: vdesktop $drive"
 fi
-
-cleanup

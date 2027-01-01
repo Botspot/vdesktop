@@ -1,0 +1,44 @@
+#!/bin/bash
+#get the icons for the download list from the one of Raspberry Pi Imager, and make small .png files of them in icons/distros. Run this if there are new systems: those have a plain icon until then
+#Needs imagemagick, librsvg2-bin and pngquant
+cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
+mkdir -p icons/distros
+temp="$(mktemp -d)"
+trap 'rm -rf "$temp"' EXIT
+wget -qO "$temp/list" https://downloads.raspberrypi.com/os_list_imagingutility_v4.json || exit 1
+
+make_icon() { #$1 is the name of the system without its version, $2 the link to its icon
+  local file="$temp/$1" format=
+  if [[ "$2" == data:*base64,* ]];then
+    base64 -d <<< "${2#*base64,}" > "$file"
+  else
+    wget -qO "$file" --timeout=20 --tries=2 "$2"
+  fi
+  #only these formats: imagemagick would also run things like postscript
+  case "$(file -b --mime-type "$file")" in
+    image/svg+xml|text/xml) rsvg-convert -w 96 -h 96 --keep-aspect-ratio "$file" -o "$file.png" ;;
+    image/png) format=png ;;
+    image/jpeg) format=jpeg ;;
+    image/webp) format=webp ;;
+    *) echo "$1: no usable icon at ${2::100}"; return ;;
+  esac
+  [ -z "$format" ] && format=png || mv "$file" "$file.png"
+  convert "$format:$file.png" -trim +repage -resize 20x20 -background none -gravity center -extent 20x20 -strip "png32:$file.small" 2>/dev/null && pngquant --strip 64 - < "$file.small" > "icons/distros/$1.png"
+}
+
+names=()
+while IFS=$'\t' read -r name link ;do
+  #'Armbian OS' -> armbian-os, 'OpenCCU Nightly Snapshots' and 'Raspberry Pi OS (64-bit)' without the details
+  name="$(sed 's/(.*// ; s/ - .*//' <<< "${name,,}" | grep -o '[a-z0-9]*' | xargs | tr ' ' -)"
+  for known in "${names[@]}" ;do
+    [ "$name" == "$known" ] || [[ "$name" == "$known"-* ]] && continue 2
+  done
+  names+=("$name")
+  #some of these servers are slow
+  while [ "$(jobs -rp | wc -l)" -ge 8 ];do
+    wait -n
+  done
+  make_icon "$name" "$link" </dev/null &
+done < <(./list-systems "$temp/list" icons | awk -F '\t' '!seen[$1]++ {print length($1) "\t" $0}' | sort -n | cut -f 2-)
+wait
+echo "${#names[@]} systems, $(ls icons/distros | wc -l) icons"

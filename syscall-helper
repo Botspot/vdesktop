@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+#start a program (systemd-nspawn), and answer some system calls of everything that runs in it. It never gets access to the keyrings of the host. Usage: syscall-helper [--no-peergroups] [--no-memory-lock] [--modules] [--drives <major>:<minor>,...] <command> <arguments>
+#--no-peergroups: qemu-user does it wrong if a user has more than one group (SO_PEERGROUPS), and then systemd in the guest asks again forever. Without it, systemd looks up the groups by itself
+#--no-memory-lock: pretend that memory was locked, so that it is never swapped out. An emulated guest may not do that, and some programs do not start without it
+#--modules: if the guest wants to load a kernel module for a firewall or a virtual network card, load the one of the host with the same name. Needs root
+#--drives: let the guest use these virtual drives like real ones. Inside of a user namespace the kernel does not allow to mount them or to reload their partitions, so this does it for the guest. Needs root
+import array, ctypes, errno, fcntl, os, re, socket, stat, struct, subprocess, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+#numbers of the system calls getsockopt, mount, umount2, ioctl and seccomp, and how the kernel calls this processor type
+GETSOCKOPT, MOUNT, UMOUNT, IOCTL, SECCOMP, ARCH = {'aarch64': (209, 40, 39, 29, 277, 0xC00000B7), 'x86_64': (55, 165, 166, 16, 317, 0xC000003E), 'armv7l': (295, 21, 52, 54, 383, 0x40000028)}[os.uname().machine]
+INIT_MODULE, FINIT_MODULE = {'aarch64': (105, 273), 'x86_64': (175, 313), 'armv7l': (128, 379)}[os.uname().machine]
+BPF, BPF_32 = {'aarch64': (280, 386), 'x86_64': (321, 357), 'armv7l': (386, 386)}[os.uname().machine]
+MEMORY_LOCKS = {'aarch64': (228, 230, 284), 'x86_64': (149, 151, 325), 'armv7l': (150, 152, 390)}[os.uname().machine] #mlock, mlockall, mlock2
+#add_key, request_key and keyctl. The second list is for 32-bit programs, which have other numbers, and the name of their processor type does not matter
+KEYRING, KEYRING_32 = {'aarch64': ((217, 218, 219), (309, 310, 311)), 'x86_64': ((248, 249, 250), (286, 287, 288)), 'armv7l': ((309, 310, 311), ())}[os.uname().machine]
+SOL_SOCKET, SO_PEERGROUPS = 1, 59
+BLKRRPART, BLKPG, LOOP_CTL_ADD, LOOP_CTL_REMOVE, LOOP_CTL_GET_FREE = 0x125F, 0x1269, 0x4C80, 0x4C81, 0x4C82
+#what openvt asks a text console: is this one, which one is visible, and which one is free
+KDGKBTYPE, VT_GETSTATE, VT_OPENQRY = 0x4B33, 0x5603, 0x5600
+ALLOW, REFUSE, ASK = 0x7fff0000, 0x00050000, 0x7fc00000 #what a filter can answer. ASK means that this script decides
+RECEIVE, SEND, IS_VALID, CONTINUE = 0xC0502100, 0xC0182101, 0x40082102, 1
+MS_REMOUNT, MS_BIND, MS_MOVE, MS_PROPAGATION, CLONE_NEWNS, MS_REC, MS_PRIVATE = 32, 4096, 8192, 0x1E0000, 0x20000, 16384, 0x40000
+OPEN_TREE, FSOPEN, PIDFD_GETFD = 428, 430, 438 #the same on every processor type
+CAP_SYS_ADMIN, MNT_DETACH = 21, 2
+FILESYSTEMS = ('ext2', 'ext3', 'ext4', 'vfat', 'msdos', 'exfat', 'btrfs', 'xfs', 'f2fs', 'squashfs', 'iso9660')
+
+#other modules are none of the guest's business: a bug in any old driver could be used to take over the host
+MODULES = re.compile(r'/kernel/(net/([^/]+/)?netfilter/|net/(bridge|8021q)/|drivers/net/(veth|dummy|ifb|macvlan|ipvlan|vxlan|vrf|tun|wireguard)\b)')
+
+def filter_program(peergroups, memory_lock, drives, modules):
+  LOAD, JUMP_IF_EQUAL, RETURN = 0x20, 0x15, 0x06
+  NUMBER, ARGUMENT2, ARGUMENT3 = 0, 24, 32 #positions in struct seccomp_data
+  def rule(checks, answer): #each check: position, value. If all are true, return the answer
+    lines = []
+    for i, (position, value) in enumerate(checks):
+      lines += [(LOAD, 0, 0, position), (JUMP_IF_EQUAL, 0, (len(checks) - i - 1) * 2 + 1, value)]
+    return lines + [(RETURN, 0, 0, answer)]
+  #the keyrings of the kernel belong to the host. Docker is fine without them, but only if the kernel seems to be too old for them. systemd-nspawn would say "not permitted" instead
+  no_keyring_32 = [line for number in KEYRING_32 for line in rule([(NUMBER, number)], REFUSE | errno.ENOSYS)] + rule([(NUMBER, BPF_32)], REFUSE | errno.EPERM) + [(RETURN, 0, 0, ALLOW)]
+  lines = [(LOAD, 0, 0, 4), (JUMP_IF_EQUAL, len(no_keyring_32), 0, ARCH)] + no_keyring_32
+  for number in KEYRING:
+    lines += rule([(NUMBER, number)], REFUSE | errno.ENOSYS)
+  if not peergroups:
+    lines += rule([(NUMBER, GETSOCKOPT), (ARGUMENT2, SOL_SOCKET), (ARGUMENT3, SO_PEERGROUPS)], REFUSE | errno.ENOPROTOOPT)
+  for number in () if memory_lock else MEMORY_LOCKS:
+    lines += rule([(NUMBER, number)], REFUSE) #with error number 0, which means success
+  if modules:
+    lines += rule([(NUMBER, INIT_MODULE)], ASK) + rule([(NUMBER, FINIT_MODULE)], ASK)
+  lines += rule([(NUMBER, BPF)], ASK if modules or drives else REFUSE | errno.EPERM)
+  if drives:
+    lines += rule([(NUMBER, MOUNT)], ASK) + rule([(NUMBER, UMOUNT)], ASK)
+    #newer versions of the mount command do it in many small steps. If the kernel seems to be too old for that, they use the mount system call
+    for number in FSOPEN, OPEN_TREE:
+      lines += rule([(NUMBER, number)], REFUSE | errno.ENOSYS)
+    for request in BLKRRPART, BLKPG, LOOP_CTL_GET_FREE, KDGKBTYPE, VT_GETSTATE, VT_OPENQRY:
+      lines += rule([(NUMBER, IOCTL), (ARGUMENT2, request)], ASK)
+    for request in LOOP_CTL_ADD, LOOP_CTL_REMOVE:
+      lines += rule([(NUMBER, IOCTL), (ARGUMENT2, request)], REFUSE | errno.EPERM)
+  lines += [(RETURN, 0, 0, ALLOW)]
+  code = ctypes.create_string_buffer(b''.join(struct.pack('HBBI', *line) for line in lines))
+  return ctypes.create_string_buffer(struct.pack('HP', len(lines), ctypes.addressof(code))), code
+
+def read_memory(pid, address, size):
+  with open(f'/proc/{pid}/mem', 'rb', 0) as memory:
+    memory.seek(address)
+    return memory.read(size)
+
+def read_text(pid, address):
+  if address == 0:
+    return None
+  #only read to the end of the page, the next one might not exist
+  text = b''
+  while b'\0' not in text and len(text) < 8192:
+    text += read_memory(pid, address + len(text), 4096 - (address + len(text)) % 4096)
+  return text.split(b'\0')[0]
+
+def is_drive(info, drives):
+  return stat.S_ISBLK(info.st_mode) and (os.major(info.st_rdev), os.minor(info.st_rdev)) in drives
+
+def read_status(pid, name):
+  with open(f'/proc/{pid}/status') as status:
+    return next(line.split()[1] for line in status if line.startswith(name + ':'))
+
+def namespace(pid, kind):
+  return os.readlink(f'/proc/{pid}/ns/{kind}')
+
+def is_guest_root(pid): #only root of the guest may ask for something, and not a program in a sandbox that calls itself root
+  first = None
+  process = pid
+  #the first process of the guest is the last one on the way up that does not see the processes of the host
+  try:
+    while process != '0' and namespace(process, 'pid') != namespace('self', 'pid'):
+      first = process
+      process = read_status(process, 'PPid')
+  except OSError:
+    pass #the parent has just ended
+  #as long as that is still systemd-nspawn, it is preparing the guest and does not need help
+  if first is None or os.path.basename(os.readlink(f'/proc/{first}/exe')).startswith('systemd-nspawn'):
+    return False
+  return int(read_status(pid, 'CapEff'), 16) >> CAP_SYS_ADMIN & 1 == 1 and namespace(pid, 'user') == namespace(first, 'user')
+
+def in_guest(pid, action): #run action() with the files of the guest, but with the permissions of the host. Returns 0 or the number of the error
+  child = os.fork()
+  if child == 0:
+    try:
+      root, folder = os.open(f'/proc/{pid}/root', os.O_PATH), os.open(f'/proc/{pid}/cwd', os.O_PATH)
+      if libc.setns(os.open(f'/proc/{pid}/ns/mnt', os.O_RDONLY), CLONE_NEWNS) != 0:
+        os._exit(errno.EPERM)
+      os.fchdir(root)
+      os.chroot('.')
+      os.fchdir(folder)
+      os._exit(action())
+    except OSError as error:
+      os._exit(error.errno)
+    except BaseException:
+      os._exit(errno.EIO)
+  return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+
+def load_module(pid, number, arguments):
+  #only the name counts. The file and the options come from the guest, so do not use them
+  if number == FINIT_MODULE:
+    name = os.path.basename(os.readlink(f'/proc/{pid}/fd/{arguments[0]}')).partition('.ko')[0]
+  else:
+    #programs that unpack the module themselves send its contents
+    name = re.search(rb'\0name=([^\0]+)\0', read_memory(pid, arguments[0], min(arguments[1], 1 << 24)))
+    name = name[1].decode(errors='replace') if name else ''
+  if not re.fullmatch(r'\w[\w-]*', name, re.ASCII):
+    return 0, errno.EPERM
+  file = subprocess.run(['modinfo', '-F', 'filename', name], capture_output=True, text=True).stdout.strip()
+  if not MODULES.search(file) or subprocess.run(['modprobe', name], stdin=subprocess.DEVNULL, capture_output=True).returncode != 0:
+    return 0, errno.EPERM
+  return 0, 0
+
+def allow_bpf(pid, command, address): #docker cannot start a container without telling the kernel which devices it may use. All other uses of bpf could watch the host, so they stay forbidden
+  #systemd of the guest does not need it. Without it, it skips those rules, like in every container of systemd-nspawn
+  if re.search(r'^NSpid:.*\s1$', open(f'/proc/{pid}/status').read(), re.M):
+    return False
+  PROG_LOAD, PROG_ATTACH, PROG_DETACH, PROG_GET_FD_BY_ID, PROG_QUERY = 5, 8, 9, 13, 16
+  PROG_TYPE_CGROUP_SKB, PROG_TYPE_CGROUP_DEVICE, ATTACH_CGROUP_DEVICE, NOWHERE = 8, 15, 6, 0xFFFFFFFF
+  first, second, third = struct.unpack('III', read_memory(pid, address, 12))
+  #older versions of docker load a filter for the network and attach it to nothing, to find out what the kernel can do
+  return (command == PROG_LOAD and first in (PROG_TYPE_CGROUP_SKB, PROG_TYPE_CGROUP_DEVICE)
+    or command in (PROG_ATTACH, PROG_DETACH) and (third == ATTACH_CGROUP_DEVICE or first == NOWHERE)
+    or command == PROG_QUERY and second == ATTACH_CGROUP_DEVICE
+    or command == PROG_GET_FD_BY_ID)
+
+copies = set() #where /dev and /sys were shown to a new system
+
+def answer(pid, number, arguments, drives): #returns: result, error number. None means that the kernel should do it as usual
+  if number == BPF:
+    return None if is_guest_root(pid) and allow_bpf(pid, arguments[0], arguments[1]) else (0, errno.EPERM)
+  if not is_guest_root(pid):
+    return None
+  if number in (INIT_MODULE, FINIT_MODULE):
+    return load_module(pid, number, arguments)
+  #without a user namespace the kernel allows all of this
+  if number in (MOUNT, UMOUNT) and namespace(pid, 'user') == namespace('self', 'user'):
+    return None
+  if number == UMOUNT:
+    #what is mounted inside of a copy can not be unmounted one by one, only all at once
+    target = read_text(pid, arguments[0])
+    if target in copies:
+      copies.remove(target)
+      return 0, in_guest(pid, lambda: 0 if libc.umount2(target, MNT_DETACH) == 0 else ctypes.get_errno())
+    if any(target.startswith(copy + b'/') for copy in copies):
+      return 0, 0
+    return None
+  if number == MOUNT:
+    source, target, filesystem, flags, options = arguments[:5]
+    filesystem = read_text(pid, filesystem)
+    #installers show /dev and /sys to the new system. In a user namespace that is only allowed together with everything that is mounted in there
+    if flags & ~0x8000 == MS_BIND or filesystem == b'sysfs':
+      source, target = b'/sys' if filesystem == b'sysfs' else read_text(pid, source), read_text(pid, target)
+      if source in (b'/dev', b'/dev/', b'/sys', b'/sys/') and target:
+        def bind():
+          #private, or unmounting it would also unmount what is in the real /dev or /sys
+          for flag in MS_BIND, MS_PRIVATE:
+            if libc.mount(source, target, None, ctypes.c_ulong(flag | MS_REC), None) != 0:
+              return ctypes.get_errno()
+          return 0
+        error = in_guest(pid, bind)
+        if error == 0:
+          copies.add(target.rstrip(b'/'))
+        return 0, error
+      return None
+    if flags & (MS_REMOUNT | MS_BIND | MS_MOVE | MS_PROPAGATION) or not filesystem or filesystem.decode(errors='replace') not in FILESYSTEMS:
+      return None
+    source, target, options = read_text(pid, source), read_text(pid, target), read_text(pid, options)
+    if not source or not target:
+      return None
+    def mount():
+      if not is_drive(os.stat(source), drives):
+        return errno.EPERM
+      return 0 if libc.mount(source, target, filesystem, ctypes.c_ulong(flags), options) == 0 else ctypes.get_errno()
+    return 0, in_guest(pid, mount)
+  file, request, argument = arguments[:3]
+  if request in (KDGKBTYPE, VT_GETSTATE, VT_OPENQRY):
+    #the installer of Pop!_OS sets the keyboard of the text console with openvt, and gives up if there is none. Other programs should notice that there is none
+    with open(f'/proc/{pid}/comm') as name:
+      if name.read().strip() != 'openvt':
+        return None
+    with open(f'/proc/{pid}/mem', 'wb', 0) as memory:
+      memory.seek(argument)
+      #guest/drive-prepare makes a /dev/tty63 that goes nowhere
+      memory.write({KDGKBTYPE: b'\2', VT_GETSTATE: struct.pack('HHH', 1, 0, 2), VT_OPENQRY: struct.pack('i', 63)}[request])
+    return 0, 0
+  if request == LOOP_CTL_GET_FREE:
+    for major, minor in sorted(drives):
+      if major == 7 and not os.path.exists(f'/sys/block/loop{minor}/loop/backing_file'):
+        return minor, 0
+    return 0, errno.ENOSPC
+  if not is_drive(os.stat(f'/proc/{pid}/fd/{file}'), drives):
+    return None
+  #take the file from the program itself. The kernel does not reload the partitions for somebody else while the program has reserved the drive
+  process = os.pidfd_open(int(read_status(pid, 'Tgid')))
+  device = libc.syscall(PIDFD_GETFD, process, file, 0)
+  os.close(process)
+  if device < 0:
+    return 0, ctypes.get_errno()
+  try:
+    if not is_drive(os.fstat(device), drives):
+      return None
+    if request == BLKPG:
+      #struct blkpg_ioctl_arg has the address of a struct blkpg_partition
+      operation, flags, length, address = struct.unpack('iiiP', read_memory(pid, argument, struct.calcsize('iiiP')))
+      partition = ctypes.create_string_buffer(read_memory(pid, address, struct.calcsize('qqi64s64s') + 4))
+      argument = struct.pack('iiiP', operation, flags, length, ctypes.addressof(partition))
+      fcntl.ioctl(device, request, argument)
+    else:
+      fcntl.ioctl(device, request, 0)
+    return 0, 0
+  finally:
+    os.close(device)
+
+def supervise(listener, drives):
+  while True:
+    notification = bytearray(80)
+    try:
+      fcntl.ioctl(listener, RECEIVE, notification)
+    except OSError as error:
+      if error.errno in (errno.EINTR, errno.ENOENT):
+        #ENOENT: the program was stopped while it was waiting, or nobody is left
+        import select
+        poll = select.poll()
+        poll.register(listener, select.POLLIN)
+        if any(event & select.POLLHUP for _, event in poll.poll(0)):
+          return
+        continue
+      return
+    id, pid, _, number, _, _, *arguments = struct.unpack('QIIiIQ6Q', notification)
+    try:
+      result = answer(pid, number, arguments, drives)
+    except OSError as error:
+      result = 0, error.errno
+    except Exception:
+      result = 0, errno.EIO
+    response = struct.pack('QqiI', id, 0, 0, CONTINUE) if result is None else struct.pack('QqiI', id, 0 if result[1] else result[0], -result[1], 0)
+    try:
+      fcntl.ioctl(listener, SEND, response)
+    except OSError:
+      pass #the program is gone
+
+arguments, peergroups, memory_lock, drives, modules = sys.argv[1:], True, True, set(), False
+while arguments and arguments[0].startswith('--'):
+  option = arguments.pop(0)
+  if option == '--no-peergroups':
+    peergroups = False
+  elif option == '--no-memory-lock':
+    memory_lock = False
+  elif option == '--modules':
+    modules = True
+  elif option == '--drives':
+    drives = {tuple(int(number) for number in drive.split(':')) for drive in arguments.pop(0).split(',')}
+program, code = filter_program(peergroups, memory_lock, drives, modules)
+ask = modules or drives
+
+if ask:
+  here, there = socket.socketpair()
+  if os.fork() == 0:
+    #fork again, because systemd-nspawn does not expect to have a child already
+    if os.fork() != 0:
+      os._exit(0)
+    os.setsid()
+    here.close()
+    _, extra, _, _ = there.recvmsg(1, socket.CMSG_SPACE(4))
+    there.close()
+    os.chdir('/')
+    null = os.open('/dev/null', os.O_RDWR)
+    for number in 0, 1, 2:
+      os.dup2(null, number)
+    supervise(struct.unpack('i', extra[0][2])[0], drives)
+    os._exit(0)
+  os.wait()
+  there.close()
+
+result = libc.syscall(SECCOMP, 1, 8 if ask else 0, program)
+if result < 0:
+  sys.exit(f'Failed to set the system call filter: {os.strerror(ctypes.get_errno())}')
+if ask:
+  here.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [result]))])
+  here.close()
+  os.close(result)
+os.execvp(arguments[0], arguments)

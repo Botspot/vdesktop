@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+"""run a command on a computer that seems to be unable to run 32-bit programs: the kernel ends every one of them at its first system call. To test the fallback to qemu.
+usage: dev/no-32bit COMMAND...    for example: dev/no-32bit dev/start-test armhf.img"""
+import ctypes, os, pwd, struct, sys
+
+if os.getuid() != 0:                                    # only root can do this without also breaking sudo
+    os.execvp('sudo', ['sudo', '-E', os.path.realpath(__file__), f'--user={os.getuid()}:{os.getgid()}', f'--home={os.environ["HOME"]}', *sys.argv[1:]])
+user, home, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+uid, gid = map(int, user.partition('=')[2].split(':'))
+libc = ctypes.CDLL(None, use_errno=True)
+machine = {'aarch64': 0xC00000B7, 'x86_64': 0xC000003E}[os.uname().machine]
+LOAD, JUMP_IF_EQUAL, RETURN, KILL, ALLOW = 0x20, 0x15, 0x06, 0x80000000, 0x7fff0000
+lines = [(LOAD, 0, 0, 4), (JUMP_IF_EQUAL, 1, 0, machine), (RETURN, 0, 0, KILL), (RETURN, 0, 0, ALLOW)]
+code = ctypes.create_string_buffer(b''.join(struct.pack('HBBI', *line) for line in lines))
+program = ctypes.create_string_buffer(struct.pack('HP', len(lines), ctypes.addressof(code)))
+if libc.prctl(22, 2, program, 0, 0) != 0:               # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+    sys.exit(f'seccomp: {os.strerror(ctypes.get_errno())}')
+name = pwd.getpwuid(uid).pw_name
+os.initgroups(name, gid)
+os.setgid(gid)
+os.setuid(uid)
+os.environ.update(HOME=home.partition('=')[2], USER=name, LOGNAME=name)
+os.execvp(command[0], command)

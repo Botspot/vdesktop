@@ -1,0 +1,504 @@
+#written by dev/make-protocols
+#interface: name version
+#message: r (request) or e (event), ! if it deletes the object, name, first version, arguments
+#arguments: i number, u positive number, s string, a array, h file descriptor, o object, n:interface new object. Sizes are called width and height
+wl_display 1
+ r sync 1 n:wl_callback
+ r get_registry 1 n:wl_registry
+ e error 1 o u s
+ e delete_id 1 u
+wl_registry 1
+ r bind 1 u s u n
+ e global 1 u s u
+ e global_remove 1 u
+wl_callback 1
+ e! done 1 u
+wl_compositor 7
+ r create_surface 1 n:wl_surface
+ r create_region 1 n:wl_region
+ r! release 7
+wl_shm_pool 3
+ r create_buffer 1 n:wl_buffer i width height i u
+ r! destroy 1
+ r resize 1 i
+wl_shm 3
+ r create_pool 1 n:wl_shm_pool h i
+ e format 1 u
+ r! release 2
+wl_buffer 1
+ r! destroy 1
+ e release 1
+wl_data_offer 4
+ r accept 1 u s
+ r receive 1 s h
+ r! destroy 1
+ e offer 1 s
+ r finish 3
+ r set_actions 3 u u
+ e source_actions 3 u
+ e action 3 u
+wl_data_source 4
+ r offer 1 s
+ r! destroy 1
+ e target 1 s
+ e send 1 s h
+ e cancelled 1
+ r set_actions 3 u
+ e dnd_drop_performed 3
+ e dnd_finished 3
+ e action 3 u
+wl_data_device 4
+ r start_drag 1 o o o u
+ r set_selection 1 o u
+ e data_offer 1 n:wl_data_offer
+ e enter 1 u o i i o
+ e leave 1
+ e motion 1 u i i
+ e drop 1
+ e selection 1 o
+ r! release 2
+wl_data_device_manager 4
+ r create_data_source 1 n:wl_data_source
+ r get_data_device 1 n:wl_data_device o
+ r! release 4
+wl_shell 1
+ r get_shell_surface 1 n:wl_shell_surface o
+wl_shell_surface 1
+ r pong 1 u
+ r move 1 o u
+ r resize 1 o u u
+ r set_toplevel 1
+ r set_transient 1 o i i u
+ r set_fullscreen 1 u u o
+ r set_popup 1 o u o i i u
+ r set_maximized 1 o
+ r set_title 1 s
+ r set_class 1 s
+ e ping 1 u
+ e configure 1 u width height
+ e popup_done 1
+wl_surface 7
+ r! destroy 1
+ r attach 1 o i i
+ r damage 1 i i width height
+ r frame 1 n:wl_callback
+ r set_opaque_region 1 o
+ r set_input_region 1 o
+ r commit 1
+ e enter 1 o
+ e leave 1 o
+ r set_buffer_transform 2 i
+ r set_buffer_scale 3 i
+ r damage_buffer 4 i i width height
+ r offset 5 i i
+ e preferred_buffer_scale 6 i
+ e preferred_buffer_transform 6 u
+ r get_release 7 n:wl_callback
+wl_seat 11
+ e capabilities 1 u
+ r get_pointer 1 n:wl_pointer
+ r get_keyboard 1 n:wl_keyboard
+ r get_touch 1 n:wl_touch
+ e name 2 s
+ r! release 5
+wl_pointer 11
+ r set_cursor 1 u o i i
+ e enter 1 u o i i
+ e leave 1 u o
+ e motion 1 u i i
+ e button 1 u u u u
+ e axis 1 u u i
+ r! release 3
+ e frame 5
+ e axis_source 5 u
+ e axis_stop 5 u u
+ e axis_discrete 5 u i
+ e axis_value120 8 u i
+ e axis_relative_direction 9 u u
+ e warp 11 i i
+wl_keyboard 11
+ e keymap 1 u h u
+ e enter 1 u o a
+ e leave 1 u o
+ e key 1 u u u u
+ e modifiers 1 u u u u u
+ r! release 3
+ e repeat_info 4 i i
+wl_touch 11
+ e down 1 u u o i i i
+ e up 1 u u i
+ e motion 1 u i i i
+ e frame 1
+ e cancel 1
+ r! release 3
+ e shape 6 i i i
+ e orientation 6 i i
+wl_output 4
+ e geometry 1 i i i i i s s i
+ e mode 1 u width height i
+ e done 2
+ e scale 2 i
+ r! release 3
+ e name 4 s
+ e description 4 s
+wl_region 7
+ r! destroy 1
+ r add 1 i i width height
+ r subtract 1 i i width height
+wl_subcompositor 1
+ r! destroy 1
+ r get_subsurface 1 n:wl_subsurface o o
+wl_subsurface 1
+ r! destroy 1
+ r set_position 1 i i
+ r place_above 1 o
+ r place_below 1 o
+ r set_sync 1
+ r set_desync 1
+wl_fixes 2
+ r! destroy 1
+ r destroy_registry 1 o
+ r ack_global_remove 2 o u
+wl_drm 2
+ r authenticate 1 u
+ r create_buffer 1 n:wl_buffer u width height u u
+ r create_planar_buffer 1 n:wl_buffer u width height u i i i i i i
+ e device 1 s
+ e format 1 u
+ e authenticated 1
+ e capabilities 1 u
+ r create_prime_buffer 2 n:wl_buffer h width height u i i i i i i
+org_kde_kwin_server_decoration_manager 1
+ r create 1 n:org_kde_kwin_server_decoration o
+ e default_mode 1 u
+org_kde_kwin_server_decoration 1
+ r! release 1
+ r request_mode 1 u
+ e mode 1 u
+wp_content_type_manager_v1 1
+ r! destroy 1
+ r get_surface_content_type 1 n:wp_content_type_v1 o
+wp_content_type_v1 1
+ r! destroy 1
+ r set_content_type 1 u
+zwp_pointer_constraints_v1 1
+ r! destroy 1
+ r lock_pointer 1 n:zwp_locked_pointer_v1 o o o u
+ r confine_pointer 1 n:zwp_confined_pointer_v1 o o o u
+zwp_locked_pointer_v1 1
+ r! destroy 1
+ r set_cursor_position_hint 1 i i
+ r set_region 1 o
+ e locked 1
+ e unlocked 1
+zwp_confined_pointer_v1 1
+ r! destroy 1
+ r set_region 1 o
+ e confined 1
+ e unconfined 1
+zwp_pointer_gestures_v1 3
+ r get_swipe_gesture 1 n:zwp_pointer_gesture_swipe_v1 o
+ r get_pinch_gesture 1 n:zwp_pointer_gesture_pinch_v1 o
+ r! release 2
+ r get_hold_gesture 3 n:zwp_pointer_gesture_hold_v1 o
+zwp_pointer_gesture_swipe_v1 3
+ r! destroy 1
+ e begin 1 u u o u
+ e update 1 u i i
+ e end 1 u u i
+zwp_pointer_gesture_pinch_v1 3
+ r! destroy 1
+ e begin 1 u u o u
+ e update 1 u i i i i
+ e end 1 u u i
+zwp_pointer_gesture_hold_v1 3
+ r! destroy 3
+ e begin 3 u u o u
+ e end 3 u u i
+zwp_idle_inhibit_manager_v1 1
+ r! destroy 1
+ r create_inhibitor 1 n:zwp_idle_inhibitor_v1 o
+zwp_idle_inhibitor_v1 1
+ r! destroy 1
+zwp_relative_pointer_manager_v1 1
+ r! destroy 1
+ r get_relative_pointer 1 n:zwp_relative_pointer_v1 o
+zwp_relative_pointer_v1 1
+ r! destroy 1
+ e relative_motion 1 u u i i i i
+zwp_text_input_v3 2
+ r! destroy 1
+ r enable 1
+ r disable 1
+ r set_surrounding_text 1 s i i
+ r set_text_change_cause 1 u
+ r set_content_type 1 u u
+ r set_cursor_rectangle 1 i i width height
+ r commit 1
+ e enter 1 o
+ e leave 1 o
+ e preedit_string 1 s i i
+ e commit_string 1 s
+ e delete_surrounding_text 1 u u
+ e done 1 u
+ e action 2 u u
+ e language 2 s
+ r set_available_actions 2 a
+ r show_input_panel 2
+ r hide_input_panel 2
+ e preedit_hint 2 u u u
+zwp_text_input_manager_v3 2
+ r! destroy 1
+ r get_text_input 1 n:zwp_text_input_v3 o
+zxdg_decoration_manager_v1 2
+ r! destroy 1
+ r get_toplevel_decoration 1 n:zxdg_toplevel_decoration_v1 o
+zxdg_toplevel_decoration_v1 2
+ r! destroy 1
+ r set_mode 1 u
+ r unset_mode 1
+ e configure 1 u
+zwp_keyboard_shortcuts_inhibit_manager_v1 1
+ r! destroy 1
+ r inhibit_shortcuts 1 n:zwp_keyboard_shortcuts_inhibitor_v1 o o
+zwp_keyboard_shortcuts_inhibitor_v1 1
+ r! destroy 1
+ e active 1
+ e inactive 1
+zwp_primary_selection_device_manager_v1 1
+ r create_source 1 n:zwp_primary_selection_source_v1
+ r get_device 1 n:zwp_primary_selection_device_v1 o
+ r! destroy 1
+zwp_primary_selection_device_v1 1
+ r set_selection 1 o u
+ e data_offer 1 n:zwp_primary_selection_offer_v1
+ e selection 1 o
+ r! destroy 1
+zwp_primary_selection_offer_v1 1
+ r receive 1 s h
+ r! destroy 1
+ e offer 1 s
+zwp_primary_selection_source_v1 1
+ r offer 1 s
+ r! destroy 1
+ e send 1 s h
+ e cancelled 1
+zxdg_output_manager_v1 3
+ r! destroy 1
+ r get_xdg_output 1 n:zxdg_output_v1 o
+zxdg_output_v1 3
+ r! destroy 1
+ e logical_position 1 i i
+ e logical_size 1 width height
+ e done 1
+ e name 2 s
+ e description 2 s
+wp_viewporter 1
+ r! destroy 1
+ r get_viewport 1 n:wp_viewport o
+wp_viewport 1
+ r! destroy 1
+ r set_source 1 i i width height
+ r set_destination 1 width height
+zwp_tablet_manager_v2 2
+ r get_tablet_seat 1 n:zwp_tablet_seat_v2 o
+ r! destroy 1
+zwp_tablet_seat_v2 2
+ r! destroy 1
+ e tablet_added 1 n:zwp_tablet_v2
+ e tool_added 1 n:zwp_tablet_tool_v2
+ e pad_added 1 n:zwp_tablet_pad_v2
+zwp_tablet_tool_v2 2
+ r set_cursor 1 u o i i
+ r! destroy 1
+ e type 1 u
+ e hardware_serial 1 u u
+ e hardware_id_wacom 1 u u
+ e capability 1 u
+ e done 1
+ e removed 1
+ e proximity_in 1 u o o
+ e proximity_out 1
+ e down 1 u
+ e up 1
+ e motion 1 i i
+ e pressure 1 u
+ e distance 1 u
+ e tilt 1 i i
+ e rotation 1 i
+ e slider 1 i
+ e wheel 1 i i
+ e button 1 u u u
+ e frame 1 u
+zwp_tablet_v2 2
+ r! destroy 1
+ e name 1 s
+ e id 1 u u
+ e path 1 s
+ e done 1
+ e removed 1
+ e bustype 2 u
+zwp_tablet_pad_ring_v2 2
+ r set_feedback 1 s u
+ r! destroy 1
+ e source 1 u
+ e angle 1 i
+ e stop 1
+ e frame 1 u
+zwp_tablet_pad_strip_v2 2
+ r set_feedback 1 s u
+ r! destroy 1
+ e source 1 u
+ e position 1 u
+ e stop 1
+ e frame 1 u
+zwp_tablet_pad_group_v2 2
+ r! destroy 1
+ e buttons 1 a
+ e ring 1 n:zwp_tablet_pad_ring_v2
+ e strip 1 n:zwp_tablet_pad_strip_v2
+ e modes 1 u
+ e done 1
+ e mode_switch 1 u u u
+ e dial 2 n:zwp_tablet_pad_dial_v2
+zwp_tablet_pad_v2 2
+ r set_feedback 1 u s u
+ r! destroy 1
+ e group 1 n:zwp_tablet_pad_group_v2
+ e path 1 s
+ e buttons 1 u
+ e done 1
+ e button 1 u u u
+ e enter 1 u o o
+ e leave 1 u o
+ e removed 1
+zwp_tablet_pad_dial_v2 2
+ r set_feedback 1 s u
+ r! destroy 1
+ e delta 1 i
+ e frame 1 u
+xdg_wm_base 7
+ r! destroy 1
+ r create_positioner 1 n:xdg_positioner
+ r get_xdg_surface 1 n:xdg_surface o
+ r pong 1 u
+ e ping 1 u
+xdg_positioner 7
+ r! destroy 1
+ r set_size 1 width height
+ r set_anchor_rect 1 i i width height
+ r set_anchor 1 u
+ r set_gravity 1 u
+ r set_constraint_adjustment 1 u
+ r set_offset 1 i i
+ r set_reactive 3
+ r set_parent_size 3 i i
+ r set_parent_configure 3 u
+xdg_surface 7
+ r! destroy 1
+ r get_toplevel 1 n:xdg_toplevel
+ r get_popup 1 n:xdg_popup o o
+ r set_window_geometry 1 i i width height
+ r ack_configure 1 u
+ e configure 1 u
+xdg_toplevel 7
+ r! destroy 1
+ r set_parent 1 o
+ r set_title 1 s
+ r set_app_id 1 s
+ r show_window_menu 1 o u i i
+ r move 1 o u
+ r resize 1 o u u
+ r set_max_size 1 width height
+ r set_min_size 1 width height
+ r set_maximized 1
+ r unset_maximized 1
+ r set_fullscreen 1 o
+ r unset_fullscreen 1
+ r set_minimized 1
+ e configure 1 width height a
+ e close 1
+ e configure_bounds 4 width height
+ e wm_capabilities 5 a
+xdg_popup 7
+ r! destroy 1
+ r grab 1 o u
+ e configure 1 i i width height
+ e popup_done 1
+ r reposition 3 o u
+ e repositioned 3 u
+zwp_linux_dmabuf_v1 6
+ r! destroy 1
+ r create_params 1 n:zwp_linux_buffer_params_v1
+ e format 1 u
+ e modifier 3 u u u
+ r get_default_feedback 4 n:zwp_linux_dmabuf_feedback_v1
+ r get_surface_feedback 4 n:zwp_linux_dmabuf_feedback_v1 o
+zwp_linux_buffer_params_v1 6
+ r! destroy 1
+ r add 1 h u u u u u
+ r create 1 width height u u
+ e created 1 n:wl_buffer
+ e failed 1
+ r create_immed 2 n:wl_buffer width height u u
+ r set_sampling_device 6 a
+zwp_linux_dmabuf_feedback_v1 6
+ r! destroy 1
+ e done 1
+ e format_table 1 h u
+ e main_device 1 a
+ e tranche_done 1
+ e tranche_target_device 1 a
+ e tranche_formats 1 a
+ e tranche_flags 1 u
+wp_single_pixel_buffer_manager_v1 1
+ r! destroy 1
+ r create_u32_rgba_buffer 1 n:wl_buffer u u u u
+wp_cursor_shape_manager_v1 2
+ r! destroy 1
+ r get_pointer 1 n:wp_cursor_shape_device_v1 o
+ r get_tablet_tool_v2 1 n:wp_cursor_shape_device_v1 o
+wp_cursor_shape_device_v1 2
+ r! destroy 1
+ r set_shape 1 u u
+wp_fractional_scale_manager_v1 1
+ r! destroy 1
+ r get_fractional_scale 1 n:wp_fractional_scale_v1 o
+wp_fractional_scale_v1 1
+ r! destroy 1
+ e preferred_scale 1 u
+xdg_activation_v1 1
+ r! destroy 1
+ r get_activation_token 1 n:xdg_activation_token_v1
+ r activate 1 s o
+xdg_activation_token_v1 1
+ r set_serial 1 u o
+ r set_app_id 1 s
+ r set_surface 1 o
+ r commit 1
+ e done 1 s
+ r! destroy 1
+wp_linux_drm_syncobj_manager_v1 1
+ r! destroy 1
+ r get_surface 1 n:wp_linux_drm_syncobj_surface_v1 o
+ r import_timeline 1 n:wp_linux_drm_syncobj_timeline_v1 h
+wp_linux_drm_syncobj_timeline_v1 1
+ r! destroy 1
+wp_linux_drm_syncobj_surface_v1 1
+ r! destroy 1
+ r set_acquire_point 1 o u u
+ r set_release_point 1 o u u
+wp_tearing_control_manager_v1 1
+ r! destroy 1
+ r get_tearing_control 1 n:wp_tearing_control_v1 o
+wp_tearing_control_v1 1
+ r set_presentation_hint 1 u
+ r! destroy 1
+wp_presentation 2
+ r! destroy 1
+ r feedback 1 o n:wp_presentation_feedback
+ e clock_id 1 u
+wp_presentation_feedback 2
+ e sync_output 1 o
+ e! presented 1 u u u u u u u
+ e! discarded 1

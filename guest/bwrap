@@ -1,0 +1,14 @@
+#!/bin/bash
+#takes the place of bwrap in guests that run in FEX: flatpak and others make sandboxes with it, and no program can start in there without the files of FEX
+#add them behind the options that make the sandbox. --args gets most of those from a file
+options=()
+while [ $# -gt 0 ] ;do
+  case "$1" in
+    --args) options+=("$1" "$2"); shift 2; break ;;
+    --) break ;;
+  esac
+  options+=("$1")
+  shift
+done
+[ $# -gt 0 ] && options+=(--ro-bind /run/vdesktop /run/vdesktop)
+exec /run/vdesktop-bwrap/bwrap "${options[@]}" "$@"

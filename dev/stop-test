@@ -1,0 +1,19 @@
+#!/bin/bash
+#stop the guest started by start-test, wait until vdesktop has cleaned up. Usage: stop-test [poweroff|kill]
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+machine="${VDESKTOP_MACHINE_NAME:-test}"
+before="$(cat "$XDG_RUNTIME_DIR/vdesktop-test-$machine/host-sound" 2>/dev/null)"
+now="$("$DIRECTORY/host-sound")"
+[ ! -z "$before" ] && [ "$before" != "$now" ] && echo -e "WARNING: the sound settings of the host changed during this test. Before:\n$before\nNow:\n$now"
+if [ "$1" == poweroff ];then
+  #machinectl sends a signal that does not arrive in qemu
+  "$DIRECTORY/guest-run" /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; command -v systemctl >/dev/null && systemctl poweroff || poweroff'
+else
+  sudo machinectl kill --signal=KILL "$machine"
+fi
+for i in {1..75} ;do
+  [ -e "/run/vdesktop-$machine" ] || exit 0
+  sleep 0.2
+done
+echo "Still not cleaned up after 15 seconds"
+exit 1

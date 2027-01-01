@@ -1,0 +1,54 @@
+#!/bin/bash
+#the first program in a guest for another type of processor, before systemd: tell the kernel to run the programs of this guest with an emulator
+#this is the bash of the host with the libraries of the host, because nothing in the guest can run yet. (see emulation_prepare in vdesktop)
+host=/run/vdesktop/host
+mount() { #the one of the host
+  "$host/ld.so" --library-path "$host" "$host/mount" "$@"
+}
+
+replace() { #start /run/vdesktop/$1 instead of /usr/bin/$1. The original moves to the folder /run/vdesktop-$1, also with the other name $2
+  local name
+  mount -t tmpfs -o X-mount.mkdir,mode=755 vdesktop /run/vdesktop-$1
+  for name in "$@" ;do
+    : > /run/vdesktop-$1/$name
+    mount --bind /usr/bin/$1 /run/vdesktop-$1/$name && mount --make-private /run/vdesktop-$1/$name || return 1
+  done
+  mount --bind /run/vdesktop/$1 /usr/bin/$1
+}
+
+#since linux 6.7, a container with its own user namespace has its own list, and the one of the host stays as it is
+#the list is gone when it gets unmounted, and then not even systemd can finish the shutdown. In /dev systemd leaves it alone
+binfmt=/dev/vdesktop-binfmt
+mount -t binfmt_misc -o X-mount.mkdir binfmt_misc $binfmt || exit 1
+while IFS= read -r rule ;do
+  printf '%s' "$rule" > $binfmt/register || exit 1
+done < "$host/binfmt"
+[ ! -d /run/vdesktop-proc ] || umount /run/vdesktop-proc #see namespaces_start in vdesktop
+#systemd-resolved cannot start in qemu, and without it there would be no file with the name servers. If it does start, it writes these two by itself
+if [ -f /run/vdesktop/resolv.conf ];then
+  mkdir -p /run/systemd/resolve
+  cp /run/vdesktop/resolv.conf /run/systemd/resolve/resolv.conf
+  cp /run/vdesktop/resolv.conf /run/systemd/resolve/stub-resolv.conf
+fi
+#systemd-nspawn protects these, because it does not know that the network and the limits for user namespaces belong to the guest. flatpak needs the second one
+for folder in /proc/sys/net /proc/sys/user ;do
+  mount --bind $folder $folder && mount -o remount,bind,rw $folder
+done
+#the same for its network cards, but only if it has its own list of them. /sys/devices/virtual/net then shows no others
+if [ -e /run/vdesktop/own-network ] && [ -e /usr/bin/udevadm ];then
+  mount --bind /sys/devices/virtual/net /sys/devices/virtual/net && mount -o remount,bind,rw /sys/devices/virtual/net && mount -o remount,rw /sys/devices/virtual/net 2>/dev/null #the last one is refused by newer versions of systemd-nspawn, but they do not need it
+  replace udevadm systemd-udevd
+fi
+
+#every program that runs in FEX talks to this server first. All users have to reach its socket
+if [ -d /run/vdesktop/femu ];then
+  [ -e /usr/bin/bwrap ] && replace bwrap
+  umask 0
+  FEX_APP_DATA_LOCATION=/run/vdesktop/femu/ /run/vdesktop/femu/FEXServer --persistent 100000000
+  umask 22
+fi
+#from here on, only programs of the guest start
+[ ! -f "$host/empty" ] || umount /etc/ld.so.preload
+unset SHELL
+[ -f /run/vdesktop/plain-init ] && exec /run/vdesktop/start-plain
+exec /sbin/init

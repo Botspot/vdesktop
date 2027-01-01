@@ -1,0 +1,91 @@
+#!/usr/bin/python3 -I
+"""Keep a guest from using up the memory of the host, which would freeze the host for a long time. Runs on the host as root, started by vdesktop
+usage: memory-guard MACHINE_NAME [MAX_MEMORY]           (MAX_MEMORY is for the whole guest, for example 3G)
+systemd can limit the memory too, but the kernel of the raspberry pi has that turned off (cgroup_disable=memory), and then the limit does nothing.
+When the host is almost out of memory, or has to wait for swap most of the time, or the guest uses more than MAX_MEMORY, the biggest program of the guest is ended. Never one of the host."""
+import ctypes, glob, os, re, signal, subprocess, sys, time
+
+name, limit = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ''
+limit = int(float(limit[:-1] if limit[-1:].isalpha() else limit) * {'G': 1 << 20, 'M': 1 << 10, 'K': 1}.get(limit[-1:].upper(), 1 / 1024)) if limit else None
+
+ctypes.CDLL(None).mlockall(3)                           # stay out of the swap, to still be quick when nothing else is
+os.nice(-15)
+
+def machine(what):
+    return subprocess.run(['machinectl', 'show', name, '-p', what, '--value'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+
+def read(path):
+    try:
+        with open(path) as file:
+            return file.read()
+    except OSError:                                     # it just exited
+        return ''
+
+def kilobytes(text, *names):
+    return sum(int(number) for name, number in re.findall(r'^(\w+):\s+(\d+) kB', text, re.M) if name in names)
+
+def in_guest(pid):
+    """is this program a descendant of the first program of the guest? Check this before ending anything, so that a program of the host is safe whatever else goes wrong"""
+    while pid not in ('', '0', '1'):
+        if pid == first:
+            return True
+        pid = ''.join(re.findall(r'^PPid:\s+(\d+)', read(f'/proc/{pid}/status'), re.M))
+    return False
+
+def programs(exact=False):
+    """all programs of the guest except its systemd, as (memory in kB, pid). The files that they opened do not count, the kernel can drop those
+    The quick way counts shared memory once for every program that uses it, which is far too much for an emulated guest. exact divides it between them"""
+    found = []
+    for folder, _, _ in os.walk(cgroup):
+        for pid in read(folder + '/cgroup.procs').split():
+            if pid != first and in_guest(pid):
+                size = kilobytes(read(f'/proc/{pid}/smaps_rollup'), 'Pss_Anon', 'Pss_Shmem', 'SwapPss') if exact else 0
+                found.append((size or kilobytes(read(f'/proc/{pid}/status'), 'RssAnon', 'RssShmem', 'VmSwap'), int(pid)))
+    return sorted(found, reverse=True)
+
+# while the guest starts, its first program is still in the group of the terminal that started vdesktop, together with the programs of the user. Wait until it is in its own
+for _ in range(300):
+    first, unit = machine('Leader'), machine('Unit')
+    path = next((line.split(':', 2)[2] for line in read(f'/proc/{first}/cgroup').splitlines() if unit and f'/{unit}' in line + '/'), None) if first else None
+    if path and unit in path.split('/'):
+        break
+    time.sleep(0.2)
+else:
+    sys.exit(f'memory-guard: found no group for the machine {name}, so its memory is not limited')
+path = path[:path.index(f'/{unit}')] + f'/{unit}'
+cgroup = next(iter(glob.glob('/sys/fs/cgroup' + glob.escape(path)) + glob.glob('/sys/fs/cgroup/systemd' + glob.escape(path))), None)
+if not cgroup:
+    sys.exit('memory-guard: this system has no cgroups')
+
+while os.path.exists(f'/proc/{first}'):
+    time.sleep(1)
+    memory = read('/proc/meminfo')
+    total = kilobytes(memory, 'MemTotal')
+    left = kilobytes(memory, 'MemAvailable', 'SwapFree')
+    waiting = re.search(r'^full avg10=([\d.]+)', read('/proc/pressure/memory'), re.M)
+    if left < max(600 << 10, (total + kilobytes(memory, 'SwapTotal')) // 12):
+        reason = f'this computer has only {left >> 10} MB of memory left'
+    elif waiting and float(waiting[1]) > 40:
+        reason = 'this computer is only waiting for its swap'
+    elif limit:
+        reason = None
+    else:
+        continue
+    guest = programs()
+    if not reason and sum(size for size, _ in guest) > limit:
+        guest = programs(exact=True)
+    used = sum(size for size, _ in guest)
+    if limit and used > limit:
+        reason = f'the guest uses more than VDESKTOP_MAX_MEMORY={sys.argv[2]}'
+    elif not reason or used < total // 8:               # it is not the fault of the guest
+        continue
+    if not guest:
+        continue
+    size, pid = guest[0]
+    program = read(f'/proc/{pid}/comm').strip()
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        continue
+    print(f'\r\n\033[91mEnded {program} in {name}, which used {size >> 10} MB, because {reason}.\033[0m\r', flush=True)
+    time.sleep(2)                                       # until its memory is free

@@ -1,0 +1,7 @@
+#!/bin/sh
+#runs inside the guest as /usr/local/bin/startx: start the desktop from a text login, in the window of vdesktop
+. /run/vdesktop/config
+for argument in "$@" ;do
+  [ "$argument" = -- ] && exec /usr/bin/startx "$@"
+done
+exec /usr/bin/startx "$@" -- /run/vdesktop/xserver ":$X_DISPLAY"

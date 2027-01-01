@@ -1,0 +1,14 @@
+#!/bin/bash
+#run a command inside the running guest, as root. With GUEST_USER=name it runs like a program that this user started from the desktop
+#it is stopped after GUEST_TIMEOUT seconds (default 15), because systemctl can hang forever when the guest is broken
+leader="$(machinectl show "${VDESKTOP_MACHINE_NAME:-test}" -p Leader --value)" || exit 1
+#a guest that shuts down freezes this command too, and then waits for it. Only KILL ends it, and only if timeout runs as root
+enter=(sudo timeout -k 1 "${GUEST_TIMEOUT:-15}" nsenter -t "$leader" -a)
+if [ ! -z "$GUEST_USER" ];then
+  #copy the environment of the desktop panel or window manager
+  exec "${enter[@]}" bash -c 'pid="$(pgrep -n -u "$0" "wf-panel-pi|lxpanel|xfce4-panel|plasmashell|cosmic-panel|gnome-shell|labwc")" || { echo "No desktop of user $0 found" 1>&2; exit 1; }
+mapfile -d "" env < "/proc/$pid/environ"
+cd /
+exec setpriv --reuid="$0" --regid="$(id -g "$0")" --init-groups env -i "${env[@]}" env -u WAYLAND_SOCKET "$@"' "$GUEST_USER" "$@"
+fi
+exec "${enter[@]}" "$@"

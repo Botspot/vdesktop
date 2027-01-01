@@ -1,0 +1,7 @@
+#!/bin/sh
+#guests that run with FEX: let qemu run systemd, because FEX does not tell it which processes it started. (FEX ignores CLONE_PIDFD)
+#the kernel recognizes systemd by the start of its file, which an update changes. So this runs again after an update, before systemd restarts itself
+binfmt=/dev/vdesktop-binfmt
+header="$(od -An -v -tx1 -N64 /usr/lib/systemd/systemd | tr -d '\n' | sed 's/ /\\x/g')"
+name="vdesktop-systemd-$(echo "$header" | cksum | cut -d' ' -f1)"
+[ -e "$binfmt/$name" ] || printf '%s' ":$name:M::$header::/run/vdesktop/host/qemu-$1:OCF" > "$binfmt/register"

@@ -1,0 +1,44 @@
+#!/bin/bash
+#boot an image on the invisible test screen in the background. Usage: start-test image.img|https://... [gui|cli|install new.img]. TEST_X11=yes: as on an X11 host. Changes are discarded unless VDESKTOP_DISCARD_ON_EXIT=no
+DIRECTORY="$(dirname "$(readlink -f "$0")")"
+export VDESKTOP_MACHINE_NAME="${VDESKTOP_MACHINE_NAME:-test}" #the other tools look for this name too
+export VDESKTOP_DISCARD_ON_EXIT="${VDESKTOP_DISCARD_ON_EXIT-yes}"
+export VDESKTOP_ENABLE_SOUND="${VDESKTOP_ENABLE_SOUND:-no}" #tests run while people sleep
+export VDESKTOP_MAX_MEMORY="${VDESKTOP_MAX_MEMORY:-3G}" #a broken guest must not freeze the computer of Botspot
+log="$XDG_RUNTIME_DIR/vdesktop-test-$VDESKTOP_MACHINE_NAME.log"
+"$DIRECTORY/test-screen" env &>/dev/null || "$DIRECTORY/test-screen" start || exit 1
+source <("$DIRECTORY/test-screen" env)
+[ -z "$TEST_X11" ] || { unset WAYLAND_DISPLAY; export XDG_SESSION_TYPE=x11; } #act as if the desktop of the host uses X11
+
+#run a copy: bash reads scripts while it runs them, so editing vdesktop during a test would make it jump to a random line
+copy="$XDG_RUNTIME_DIR/vdesktop-test-$VDESKTOP_MACHINE_NAME"
+rm -rf "$copy"
+mkdir "$copy"
+(cd "$DIRECTORY/.." && cp -rp vdesktop guest clipboardsync port-forward memory-guard window-relay window-relay.protocols window-frame mount-into-guest syscall-helper netboot list-systems fex-fix.c fake-screen.c newer-arm.c settings.env icons terminal-run "$copy")
+[ -z "$TEST_RELAY" ] || cp "$TEST_RELAY" "$copy/window-relay"
+#stop-test compares this, to notice if a guest managed to change the sound settings of the host
+"$DIRECTORY/host-sound" > "$copy/host-sound"
+#keep tests out of the recently used images, the settings and the menu of Botspot
+export XDG_CONFIG_HOME="$copy/config" XDG_DATA_HOME="$copy/share"
+image="$1"
+[[ "$image" == http*://* ]] || image="$(realpath -s "$image")"
+#the programs of Botspot go first
+setsid nice -n 10 "$copy/vdesktop" "$image" "${2:-gui}" "${@:3}" </dev/null &>"$log" &
+pid=$!
+
+#return as soon as the machine is up, or as soon as it failed
+for i in {1..150} ;do
+  sleep 0.2
+  machinectl show "$VDESKTOP_MACHINE_NAME" &>/dev/null && started=yes && break
+  kill -0 $pid 2>/dev/null || break
+done
+if [ "$started" == yes ];then
+  echo "Booting, log: $log"
+  #whoever started the test may be gone before it is over, so end this guest after a while. The leader is another one if the test was restarted
+  setsid bash -c 'leader="$(machinectl show "$0" -p Leader --value)"
+    sleep "$1"
+    [ "$(machinectl show "$0" -p Leader --value 2>/dev/null)" == "$leader" ] && sudo machinectl kill --signal=KILL "$0"' "$VDESKTOP_MACHINE_NAME" "${TEST_TIME:-40m}" </dev/null &>/dev/null &
+  exit 0
+fi
+cat "$log"
+exit 1

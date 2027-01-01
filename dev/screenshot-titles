@@ -1,0 +1,38 @@
+amazon-linux-arm64|root@amazon-linux:~
+armbian-arm64|root@rpi4b: ~
+batocera-arm64|batocera-bcm2712-44-20261115 (Wayland, fake screen)
+cutefish-arm64|cutefish-1-0-nightly-20261227-2226-arm64 (Wayland, fake screen)
+dietpi-arm64|DietPi-RPi5-ARMv8-Trixie (X11)
+fedora-cosmic-arm64|Fedora-COSMIC-Disk-45-1-4-aarch64-raw (Wayland)
+fedora-iot-arm64|root@fedora:~
+fedora-kde-arm64|Fedora-KDE-Desktop-Disk-45-1-4-aarch64-raw (Wayland)
+home-assistant-arm64|Home Assistant
+kali-arm64|kali-linux-2026-4-raspberry-pi-arm64 (X11)
+kde7-arm64|KDE-7-LEEPSPVIDEO (Wayland)
+lakka-arm64|Lakka-RPi5-aarch64-6-1-20261231-db55a4c (Wayland, fake screen)
+libreelec-kodi-arm64|LibreELEC-RPi5-aarch64-12-2-1 (Wayland, fake screen)
+manjaro-arm64|Manjaro-ARM-kde-plasma-rpi4-20261012 (Wayland)
+opensuse-gnome-arm64|openSUSE-Tumbleweed-ARM-GNOME-raspberrypi-aarch64-2026-07-14 (Wayland, fake screen)
+pi-topos-armhf|pi-topOS-bookworm-release-armhf-2026-06-08-B109 (X11)
+popos-arm64|pop-os-24-04-arm64-generic-3 (Wayland)
+postmarketos-arm64|20261213-2259-nura-v26-12-phosh-pine64-pinephone (Wayland)
+raspbian-jessie-armhf|2017-07-05-raspbian-jessie (X11)
+raspbian-lite-bullseye-armhf|pi@raspberrypi: ~
+raspbian-lite-buster-armhf|pi@raspberrypi: ~
+raspbian-lite-jessie-armhf|LXTerminal
+raspbian-lite-stretch-armhf|pi@raspberrypi: ~
+raspbian-stretch-armhf|2019-04-08-raspbian-stretch (X11)
+raspbian-wheezy-armhf|2013-09-25-wheezy-raspbian (X11)
+raspios-bookworm-arm64|2026-12-29-raspios-bookworm-arm64 (Wayland)
+raspios-bullseye-armhf|2023-05-03-raspios-bullseye-armhf (X11)
+raspios-buster-armhf|2021-05-07-raspios-buster-armhf (X11)
+raspios-lite-bookworm-arm64|pi@raspberrypi: ~
+raspios-lite-trixie-arm64|pi@raspberrypi: ~
+raspios-pc-trixie-amd64|2026-10-13-raspios-trixie-amd64 (X11)
+raspios-trixie-arm64|2026-12-24-raspios-trixie-arm64 (Wayland)
+raspios-trixie-armhf|2026-12-25-raspios-trixie-armhf (Wayland)
+recalbox-arm64|recalbox-rpi5-64 (Wayland, fake screen)
+retropie-armhf|retropie-buster-4-8-rpi4-400 (Wayland, fake screen, fake GPU)
+twister-arm64|TwisterOSv3-1-0 (X11)
+ubuntu-arm64|ubuntu-26-04-1-preinstalled-desktop-arm64-raspi (Wayland, fake screen)
+whonix-gateway-amd64|Whonix-Gateway-LXQt-18-2-4-3-Intel-AMD64 (Wayland)

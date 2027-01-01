@@ -1,0 +1,40 @@
+#!/bin/bash
+#make the .png files in icons/ from the drawings in icons/vector. Run this after changing one of them. Needs librsvg2-bin, pngquant and ffmpeg
+cd "$(dirname "$(readlink -f "$0")")/../icons" || exit 1
+
+render() { #$1 is the drawing, $2 the size, $3 the file
+  rsvg-convert -w "$2" -h "$2" "vector/$1.svg" | pngquant --strip 256 - > "$3"
+}
+
+for file in vector/*.svg ;do
+  name="$(basename "$file" .svg)"
+  case "$name" in
+    logo)
+      render logo 64 logo-64.png
+      render logo 128 logo-128.png
+      render logo 512 logo.png
+      ;;
+    error|question) #beside the text of a message
+      render "$name" 48 "$name.png"
+      [ "$name" != error ] || render error 24 error-24.png #beside one line of text
+      ;;
+    tip)
+      render "$name" 24 "$name.png"
+      ;;
+    checking) #an animated one (APNG), which turns
+      frames="$(mktemp -d)"
+      for i in {00..23} ;do
+        sed "s/rotate(0 /rotate($((10#$i * 15)) /" "$file" | rsvg-convert -w 24 -h 24 > "$frames/$i.png"
+      done
+      ffmpeg -v error -y -framerate 25 -i "$frames/%02d.png" -plays 0 -f apng "$name.png"
+      rm -r "$frames"
+      ;;
+    image|disc|drive|folder|web) #types of images. The big one is for the details
+      render "$name" 20 "$name.png"
+      render "$name" 64 "$name-64.png"
+      ;;
+    *) #for buttons
+      render "$name" 20 "$name.png"
+      ;;
+  esac
+done

@@ -1,0 +1,15 @@
+#!/bin/sh
+#runs inside the guest instead of labwc and others, if there is no systemd: some systems start it without a login manager, so nobody told it about the window of vdesktop
+name="${0##*/}"
+if [ -z "$WAYLAND_DISPLAY$DISPLAY" ];then
+  . /run/vdesktop/config
+  XDG_SESSION_TYPE=wayland
+  . /run/vdesktop/host-screen
+  unset WLR_DRM_DEVICES
+  #game consoles want to know the refresh rate of the monitor. A compositor that runs in a window has none, but the monitor of fake-screen.c does
+  if [ "$NO_SEAT" = yes ] && [ -S /run/vdesktop/wayland.sock ];then
+    unset WAYLAND_DISPLAY
+    export WLR_BACKENDS=drm,libinput LD_PRELOAD=/run/vdesktop/fake-screen.so VDESKTOP_NO_SEAT=yes
+  fi
+fi
+exec "/run/vdesktop-programs/$name" "$@"
