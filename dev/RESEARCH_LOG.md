@@ -202,7 +202,7 @@ Experiment with 2026-10-13-raspios-trixie-amd64.iso, files in scratchpad/x86. vd
 - **Result Pop!_OS 24.04 arm64**: installed with the command line of distinst in 5 minutes, after its window got as far as the keyboard. pop.img boots in less than 25 s, desktop within 44 s. Password, sudo, network, terminal and closing the window work. com.system76.PowerDaemon fails, it wants real hardware.
 - **cosmic does not tell user services about DISPLAY**, so the installer of Pop!_OS quit at once. guest/session-wrapper does it, and finds the number in /tmp/.X11-unix.
 - qemu-user against box64 on the same amd64 programs: gzip 13.8 s and 7.3 s, python 9.8 s and 2.3 s, sha256sum 0.8 s and 0.36 s. Decision: only qemu, because box64 and FEX cannot run arm64 on a PC. (CORRECTED 2026-12-30: FEX is used too, see 'FEX for PC systems')
-- **Test screens must not use display :0**. sway takes the first free number, and a program of Botspot that expected its desktop there opened on the invisible screen. dev/test-screen now reserves :0 to :19 while sway starts.
+- **Test screens must not use display :0**. sway takes the first free number, and one of Botspot's programs that expected its desktop there opened on the invisible screen. dev/test-screen now reserves :0 to :19 while sway starts.
 
 ### Follow the guest, 2026-12-29
 
@@ -242,7 +242,7 @@ Experiment with 2026-10-13-raspios-trixie-amd64.iso, files in scratchpad/x86. vd
 - **Twister OS 3.1.0** (bookworm arm64, Xfce on X11, lightdm): works, with its login screen after a logout. OpenGL is llvmpipe, like in all Xephyr windows.
 - **lightdm forgets to stop** if it gets the signal while it starts the X server ("Failed to start display server - trying to restart"). PiShrink images reboot in that moment of the first boot, which then took 90 s.
   Now TimeoutStopSec=10. In the test, the desktop appeared 14 s after the start, with the reboot.
-- **MISTAKE**: tests ran at normal priority and used all cores of Botspot. dev/start-test uses nice now. Do the same with xz and similar.
+- **MISTAKE**: tests ran at normal priority and used all cores of Botspot's computer. dev/start-test uses nice now. Do the same with xz and similar.
 
 ### The window of X11 guests stays open too, 2026-12-29
 
@@ -290,14 +290,14 @@ Experiment with 2026-10-13-raspios-trixie-amd64.iso, files in scratchpad/x86. vd
 
 ### Memory, 2026-12-30
 
-- **MISTAKE**: a test guest used up the memory and froze the computer of Botspot for 30 minutes. cosmic-osk of the login screen repeats "Broken pipe" without end after its compositor has exited, and grows by 125 MB per second. Every login left one behind.
+- **MISTAKE**: a test guest used up the memory and froze Botspot's computer for 30 minutes. cosmic-osk of the login screen repeats "Broken pipe" without end after its compositor has exited, and grows by 125 MB per second. Every login left one behind.
 - That is a bug of COSMIC, and could happen on real hardware too (NOT checked). session-wrapper now ends what is left of a login screen.
 - **memory-guard** protects against the next one. MemoryMax of systemd does nothing here, because the Raspberry Pi kernel starts with cgroup_disable=memory. So a small program adds up the memory of the guest every second.
   It ends the biggest program of the guest if less than 1/12 of memory and swap is left (at least 600 MB), if programs spend 40 % of the time waiting for memory, or if the guest uses more than MAX_MEMORY.
 - **RESULT**: it ended only the leaking program, with both limits. The 40 % rule is NOT tested.
 - One stop of a Manjaro test stays unexplained: 1.5 GB were left during its wizard, which used 1 GB in the next two runs.
 - **MISTAKE**: memory-guard ended programs of the host: Chromium 5 times and Claude once, over 8 hours. It looked up the group of the guest while the guest was still starting, and still in the group of the terminal.
-  So it added up the whole login of Botspot, and ended the biggest program whenever that was more than the 3 GB for the test. Fixed: it waits for the guest's own group, and only ends descendants of the guest's first program.
+  So it added up Botspot's whole login session, and ended the biggest program whenever that was more than the 3 GB for the test. Fixed: it waits for the guest's own group, and only ends descendants of the guest's first program.
   **RESULT**: tested with programs that only use memory, in the wrong group and in the right one, and a dry run while Tails was booting showed only programs of the guest.
 
 ### LXC instead of systemd-nspawn, 2026-12-30

@@ -4,7 +4,7 @@ DIRECTORY="$(dirname "$(readlink -f "$0")")"
 export VDESKTOP_MACHINE_NAME="${VDESKTOP_MACHINE_NAME:-test}" #the other tools look for this name too
 export VDESKTOP_DISCARD_ON_EXIT="${VDESKTOP_DISCARD_ON_EXIT-yes}"
 export VDESKTOP_ENABLE_SOUND="${VDESKTOP_ENABLE_SOUND:-no}" #tests run while people sleep
-export VDESKTOP_MAX_MEMORY="${VDESKTOP_MAX_MEMORY:-3G}" #a broken guest must not freeze the computer of Botspot
+export VDESKTOP_MAX_MEMORY="${VDESKTOP_MAX_MEMORY:-3G}" #a broken guest must not freeze the human user's computer
 log="$XDG_RUNTIME_DIR/vdesktop-test-$VDESKTOP_MACHINE_NAME.log"
 "$DIRECTORY/test-screen" env &>/dev/null || "$DIRECTORY/test-screen" start || exit 1
 source <("$DIRECTORY/test-screen" env)
@@ -18,11 +18,11 @@ mkdir "$copy"
 [ -z "$TEST_RELAY" ] || cp "$TEST_RELAY" "$copy/window-relay"
 #stop-test compares this, to notice if a guest managed to change the sound settings of the host
 "$DIRECTORY/host-sound" > "$copy/host-sound"
-#keep tests out of the recently used images, the settings and the menu of Botspot
+#keep tests out of the human user's recently used images, settings and menu
 export XDG_CONFIG_HOME="$copy/config" XDG_DATA_HOME="$copy/share"
 image="$1"
 [[ "$image" == http*://* ]] || image="$(realpath -s "$image")"
-#the programs of Botspot go first
+#the human user's own programs go first
 setsid nice -n 10 "$copy/vdesktop" "$image" "${2:-gui}" "${@:3}" </dev/null &>"$log" &
 pid=$!
 

@@ -1,6 +1,6 @@
 ---
 name: test-vdesktop
-description: Test vdesktop by itself, without Botspot watching - boot an operating system image in systemd-nspawn on an invisible GPU accelerated screen, look at screenshots, click, type, run commands inside, find out why something fails, fix it, repeat. Use after changing vdesktop, guest/, port-forward, window-relay, window-frame or clipboardsync, when adding support for another image, or when asked to test or reproduce a problem with a guest.
+description: Test vdesktop by itself, without the human user watching - boot an operating system image in systemd-nspawn on an invisible GPU accelerated screen, look at screenshots, click, type, run commands inside, find out why something fails, fix it, repeat. Use after changing vdesktop, guest/, port-forward, window-relay, window-frame or clipboardsync, when adding support for another image, or when asked to test or reproduce a problem with a guest.
 ---
 
 # The test loop
@@ -42,7 +42,7 @@ Change lists survive between tests: `VDESKTOP_CHANGES=oobe VDESKTOP_DISCARD_ON_E
 - The invisible screen is the default. Use the real one only if a problem does not happen on the invisible one.
 - A test must be able to fail. If it passes on the first try, make sure that it looked at the right machine: check `machinectl list` and the picture.
 
-- **Never fill the memory of Botspot.** A leaking program in a test guest once froze this computer for 30 minutes. start-test limits a guest to 3 GB (`VDESKTOP_MAX_MEMORY`), keep that. Look at `free -m` during a test, and stop the guest below 1.5 GB available.
+- **Never fill up this computer's RAM.** A leaking program in a test guest once froze this computer for 30 minutes. start-test limits a guest to 3 GB (`VDESKTOP_MAX_MEMORY`), keep that. Look at `free -m` during a test, and stop the guest below 1.5 GB available.
 
 # Known traps
 
@@ -62,7 +62,7 @@ Change lists survive between tests: `VDESKTOP_CHANGES=oobe VDESKTOP_DISCARD_ON_E
 - Systems for another processor: `TEST_EMULATE=yes` runs any arm image with qemu, which is how to test the way it would work on a PC. Allow two minutes for the desktop, and never run two of these at once.
 - PC systems run with FEX. Test them with `VDESKTOP_EMULATOR=qemu` too. In FEX, `pgrep NAME` misses many programs because they are all named `exe`: use `pgrep -f`.
 - A test guest is ended after 40 minutes (`TEST_TIME=15m` changes that), so that it does not keep running if you get interrupted.
-- After changing memory-guard: check that it only sees programs of the guest. It ended Claude and the browser of Botspot once.
+- After changing memory-guard: check that it only sees programs of the guest. It ended Claude and the human user's browser once.
 - `dev/no-32bit dev/start-test ARMHF.img` acts like a computer that cannot run 32-bit programs, to test the fallback to qemu.
 - Never leave a program running in the guest with your own nsenter (like `journalctl -f`): the guest cannot shut down until it is gone. `dev/guest-run` has a timeout.
 - gdm and mutter-devkit ignore the first jump of the mouse, and the first key only selects the user. Log in with: enter, wait 2 s, password, enter.
@@ -74,7 +74,7 @@ Change lists survive between tests: `VDESKTOP_CHANGES=oobe VDESKTOP_DISCARD_ON_E
 - `pkill -f` inside `dev/guest-run sh -c '...'` kills its own shell, because the pattern is part of that command line.
 - PASS is not proof. Always look at the last picture of every image: a wizard once stayed stuck in front of the desktop and the test passed.
 - A blank window can mean 'still loading'. Take another picture after 20 seconds, and look at `top` in the guest, before searching for a bug.
-- `dev/test-screen` is the hidden-screen skill with a few extra commands. If Botspot wants to watch: `dev/test-screen show`, and `hide` afterwards. Keep VDESKTOP_SCREEN unset then, so that you work on the screen of this session.
+- `dev/test-screen` is the hidden-screen skill with a few extra commands. If the human user wants to watch: `dev/test-screen show`, and `hide` afterwards. Keep VDESKTOP_SCREEN unset then, so that you work on the screen of this session.
 - `dev/test-screen` plugs in a new mouse for every click. If a click does nothing right after the desktop has changed, try it again before searching for a bug.
 - `key esc` crashed sway once. Avoid it.
 - `VDESKTOP_DISCARD_ON_EXIT` is `yes` in dev/start-test. Set it to nothing to test what vdesktop chooses by itself.
@@ -86,7 +86,7 @@ Change lists survive between tests: `VDESKTOP_CHANGES=oobe VDESKTOP_DISCARD_ON_E
 - An installation disc: `dev/start-test DISC.iso install scratchpad/inst/NEW.img`. Check that the installer lists only the virtual drive before choosing to erase it.
 - An image can restart by itself at its first boot. Count `Welcome to` in the log of start-test before searching for a slow start.
 - `resize2fs_once` always fails in a guest. That is harmless.
-- The hidden screen ends by itself after 2 hours, also while Botspot watches. For long sessions: `HIDDEN_SCREEN_TIME=6h dev/test-screen start 1280x720 --show`. Never change its size while it runs, that ends its mouse and keyboard.
+- The hidden screen ends by itself after 2 hours, also while the human user watches. For long sessions: `HIDDEN_SCREEN_TIME=6h dev/test-screen start 1280x720 --show`. Never change its size while it runs, that ends its mouse and keyboard.
 - Stop a guest completely before you remove whatever serves its image.
 - `dev/guest-run` stops commands after a few seconds. Long jobs: `dev/guest-run systemd-run --unit=job -p StandardOutput=file:/root/job.log /root/job.sh`.
 - Containers in the guest: `systemd-run --pipe --wait docker run ...`. Started directly with `dev/guest-run`, podman fails because it is outside of the cgroups of the guest.
@@ -94,11 +94,11 @@ Change lists survive between tests: `VDESKTOP_CHANGES=oobe VDESKTOP_DISCARD_ON_E
 - Type into the terminal of a guest while it boots, and see if all letters arrive. Every `sudo` in the background needs `</dev/null`, or it takes part of the keys.
 - Games and Kodi ask for keys once per picture, so a key has to be held: `dev/test-screen key right 0.2`.
 - Systems without systemd have no `systemctl`: stop them with `poweroff`.
-- Look at a picture before it goes into the README: Armbian shows the public IP address of Botspot in its greeting.
-- Pictures for the README: 1280x720, fastfetch in the lower right corner, no other windows. Systems that only have a text console: fastfetch in the whole window, normal text size. Systems that cannot run fastfetch, like Kodi and game consoles: their home screen, not a settings or information page. (RetroPie only shows consoles that have a game.) Text systems run in `lxterminal --no-remote` (without that option the window opens on the real desktop of Botspot). Put the title that the window really had into `dev/screenshot-titles` (`dev/test-screen windows` shows it): `image name (mode)` for desktops, the title of the terminal for text systems. Then `dev/frame-screenshot picture.png` adds the title bar of Raspberry Pi OS and saves it in `screenshots/`. The originals are in `scratchpad/screenshots-png`.
+- Look at a picture before it goes into the README: Armbian shows the human user's public IP address in its greeting.
+- Pictures for the README: 1280x720, fastfetch in the lower right corner, no other windows. Systems that only have a text console: fastfetch in the whole window, normal text size. Systems that cannot run fastfetch, like Kodi and game consoles: their home screen, not a settings or information page. (RetroPie only shows consoles that have a game.) Text systems run in `lxterminal --no-remote` (without that option the window opens on the real desktop of the human user). Put the title that the window really had into `dev/screenshot-titles` (`dev/test-screen windows` shows it): `image name (mode)` for desktops, the title of the terminal for text systems. Then `dev/frame-screenshot picture.png` adds the title bar of Raspberry Pi OS and saves it in `screenshots/`. The originals are in `scratchpad/screenshots-png`.
 
 ## Danger
 
 `dev/guest-run` as root is not held back by the device rules of the guest: `mknod` there reaches the real drives of the host. Never write to device files with it. To test what the guest may do, use `dev/guest-run systemd-run --pipe --wait ...`.
 
-Never start a desktop or compositor directly on the host without an empty config folder. `labwc` without `-C <empty folder>` runs the autostart of Botspot a second time, on an invisible screen: browser, chat programs, their own scripts. That happened on 2026-12-29.
+Never start a desktop or compositor directly on the host without an empty config folder. `labwc` without `-C <empty folder>` runs the human user's autostart a second time, on an invisible screen: browser, chat programs, their own scripts. That happened on 2026-12-29.

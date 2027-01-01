@@ -8,7 +8,7 @@ error() { #red text and exit 1
   exit 1
 }
 
-#the hidden-screen skill does all of this now, and can show the screen to Botspot: test-screen show, test-screen hide. The rest of this script is only for labwc, which it does not have
+#the hidden-screen skill does all of this now, and can show the screen to the human user: test-screen show, test-screen hide. The rest of this script is only for labwc, which it does not have
 hidden_screen="$HOME/.claude/skills/hidden-screen/scripts/hidden-screen"
 if [ -x "$hidden_screen" ] && [ -z "$TEST_COMPOSITOR" ];then
   [ -z "$VDESKTOP_SCREEN" ] || export HIDDEN_SCREEN="$VDESKTOP_SCREEN"
