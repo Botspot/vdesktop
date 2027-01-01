@@ -1,6 +1,8 @@
+<a href="https://github.com/Botspot/pi-apps"><img src="https://github.com/Botspot/pi-apps/blob/master/icons/badge.png?raw=true" align="right"/></a>
+
 <div align="center">
 
-<img src="icons/vector/logo.svg" width="256" alt="">
+<img src="icons/spacer.png" width="200" height="1" align="left" alt=""><img src="icons/vector/logo.svg" width="256" alt="">
 
 # Vdesktop 2.0
 
@@ -23,26 +25,14 @@ That's it. The image boots like it would on a real Raspberry Pi: first-run wizar
 - **Installers work too.** Boot an `.iso`, install it to a file, and boot that file.
 - **Even systems for another processor.** Boot Raspberry Pi OS on a PC, or a PC system on a Raspberry Pi. Slower, but it works.
 
-## This is a total rewrite
-Vdesktop started in 2019 and then sat archived for years once Pi OS did not ship with a default `pi` user. Version 2.0 was written from scratch, and shares little more than the name with the old one.
-
-| | Old Vdesktop | Vdesktop 2.0 |
-| --- | --- | --- |
-| **Runs** | Raspberry Pi OS up to Buster, Twister OS, Kali | most Linux systems, old or new |
-| **Desktops** | X11 only | Wayland and X11 |
-| **Your image** | was modified directly | is never touched, unless you ask for it |
-| **Logging in** | typed `pi` and `raspberry` for you | up to the guest, like on a real computer |
-| **Other processors** | no | yes, with FEX or qemu |
-| **Installation discs** | no | yes |
-
-Old settings and commands do not carry over. If you still have the old `vdesktop` folder, move it out of the way first.
-
 ## Get started
 ```
 git clone https://github.com/Botspot/vdesktop ~/vdesktop
 mkdir -p ~/.local/bin && ln -sf ~/vdesktop/vdesktop ~/.local/bin/vdesktop
 ```
 The second line is optional. It lets you type `vdesktop` instead of `~/vdesktop/vdesktop`. If the command is not found, log out and back in: `~/.local/bin` is only noticed at login if it did not exist before. If packages are missing, Vdesktop offers to install them with `apt`.
+
+Or, [install Vdesktop from Pi-Apps.](https://pi-apps.io/install-app/install-vdesktop-on-raspberry-pi/) It does the same thing, but makes it easier to uninstall. Start it from the menu then, or with `vdesktop`.
 
 **Then run `vdesktop`.** This opens a window where you can do everything without typing commands: choose an image or drive, download a system, boot it, manage its change lists, and change the settings. It also adds Vdesktop to the menu, so you only need the terminal once. The window uses [yad-py](https://github.com/Botspot/yad-py), which Vdesktop installs the first time.
 
@@ -60,6 +50,86 @@ The rest of this page explains the commands, which do the same things.
 The desktop opens in a window, and the terminal becomes the console of the guest. If the system is set to boot to the command line, it does that, and the window opens once a desktop starts.  
 **To skip the desktop**, add `cli`. This only affects that boot and does not change the guest. To make it the default, set `VDESKTOP_BOOT_MODE=cli` in the [settings](#settings). It also works over SSH.  
 **To shut down**, use the menu of the guest, run `sudo poweroff` in the terminal, or close the window.
+
+## Gallery
+All 38 in a window on a Raspberry Pi 5. Click for the full size.
+
+<!-- screenshots -->
+<table>
+<tr>
+<td align="center"><a href="screenshots/raspbian-wheezy-armhf.webp"><img src="screenshots/raspbian-wheezy-armhf.webp" width="200" alt="Raspbian Wheezy (armhf)"></a><br><sub>Raspbian Wheezy (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspbian-jessie-armhf.webp"><img src="screenshots/raspbian-jessie-armhf.webp" width="200" alt="Raspbian Jessie (armhf)"></a><br><sub>Raspbian Jessie (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspbian-stretch-armhf.webp"><img src="screenshots/raspbian-stretch-armhf.webp" width="200" alt="Raspbian Stretch (armhf)"></a><br><sub>Raspbian Stretch (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspios-buster-armhf.webp"><img src="screenshots/raspios-buster-armhf.webp" width="200" alt="Raspberry Pi OS Buster (armhf)"></a><br><sub>Raspberry Pi OS Buster (armhf)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/raspios-bullseye-armhf.webp"><img src="screenshots/raspios-bullseye-armhf.webp" width="200" alt="Raspberry Pi OS Bullseye (armhf)"></a><br><sub>Raspberry Pi OS Bullseye (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspios-bookworm-arm64.webp"><img src="screenshots/raspios-bookworm-arm64.webp" width="200" alt="Raspberry Pi OS Bookworm (arm64)"></a><br><sub>Raspberry Pi OS Bookworm (arm64)</sub></td>
+<td align="center"><a href="screenshots/raspios-trixie-armhf.webp"><img src="screenshots/raspios-trixie-armhf.webp" width="200" alt="Raspberry Pi OS Trixie (armhf)"></a><br><sub>Raspberry Pi OS Trixie (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspios-trixie-arm64.webp"><img src="screenshots/raspios-trixie-arm64.webp" width="200" alt="Raspberry Pi OS Trixie (arm64)"></a><br><sub>Raspberry Pi OS Trixie (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/raspios-pc-trixie-amd64.webp"><img src="screenshots/raspios-pc-trixie-amd64.webp" width="200" alt="Raspberry Pi OS Trixie for PCs (amd64)"></a><br><sub>Raspberry Pi OS Trixie for PCs (amd64)</sub></td>
+<td align="center"><a href="screenshots/pi-topos-armhf.webp"><img src="screenshots/pi-topos-armhf.webp" width="200" alt="pi-topOS (armhf)"></a><br><sub>pi-topOS (armhf)</sub></td>
+<td align="center"><a href="screenshots/twister-arm64.webp"><img src="screenshots/twister-arm64.webp" width="200" alt="Twister OS (arm64)"></a><br><sub>Twister OS (arm64)</sub></td>
+<td align="center"><a href="screenshots/kde7-arm64.webp"><img src="screenshots/kde7-arm64.webp" width="200" alt="KDE 7 by leepspvideo (arm64)"></a><br><sub>KDE 7 by leepspvideo (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/kali-arm64.webp"><img src="screenshots/kali-arm64.webp" width="200" alt="Kali Linux (arm64)"></a><br><sub>Kali Linux (arm64)</sub></td>
+<td align="center"><a href="screenshots/ubuntu-arm64.webp"><img src="screenshots/ubuntu-arm64.webp" width="200" alt="Ubuntu (arm64)"></a><br><sub>Ubuntu (arm64)</sub></td>
+<td align="center"><a href="screenshots/popos-arm64.webp"><img src="screenshots/popos-arm64.webp" width="200" alt="Pop!_OS (arm64)"></a><br><sub>Pop!_OS (arm64)</sub></td>
+<td align="center"><a href="screenshots/manjaro-arm64.webp"><img src="screenshots/manjaro-arm64.webp" width="200" alt="Manjaro (arm64)"></a><br><sub>Manjaro (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/fedora-kde-arm64.webp"><img src="screenshots/fedora-kde-arm64.webp" width="200" alt="Fedora KDE (arm64)"></a><br><sub>Fedora KDE (arm64)</sub></td>
+<td align="center"><a href="screenshots/fedora-cosmic-arm64.webp"><img src="screenshots/fedora-cosmic-arm64.webp" width="200" alt="Fedora COSMIC (arm64)"></a><br><sub>Fedora COSMIC (arm64)</sub></td>
+<td align="center"><a href="screenshots/opensuse-gnome-arm64.webp"><img src="screenshots/opensuse-gnome-arm64.webp" width="200" alt="openSUSE GNOME (arm64)"></a><br><sub>openSUSE GNOME (arm64)</sub></td>
+<td align="center"><a href="screenshots/cutefish-arm64.webp"><img src="screenshots/cutefish-arm64.webp" width="200" alt="Cutefish, with a Mac application (arm64)"></a><br><sub>Cutefish, with a Mac application (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/whonix-gateway-amd64.webp"><img src="screenshots/whonix-gateway-amd64.webp" width="200" alt="Whonix Gateway (amd64)"></a><br><sub>Whonix Gateway (amd64)</sub></td>
+<td align="center"><a href="screenshots/dietpi-arm64.webp"><img src="screenshots/dietpi-arm64.webp" width="200" alt="DietPi (arm64)"></a><br><sub>DietPi (arm64)</sub></td>
+<td align="center"><a href="screenshots/postmarketos-arm64.webp"><img src="screenshots/postmarketos-arm64.webp" width="200" alt="postmarketOS (arm64)"></a><br><sub>postmarketOS (arm64)</sub></td>
+<td align="center"><a href="screenshots/libreelec-kodi-arm64.webp"><img src="screenshots/libreelec-kodi-arm64.webp" width="200" alt="LibreELEC, Kodi (arm64)"></a><br><sub>LibreELEC, Kodi (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/lakka-arm64.webp"><img src="screenshots/lakka-arm64.webp" width="200" alt="Lakka (arm64)"></a><br><sub>Lakka (arm64)</sub></td>
+<td align="center"><a href="screenshots/retropie-armhf.webp"><img src="screenshots/retropie-armhf.webp" width="200" alt="RetroPie (armhf)"></a><br><sub>RetroPie (armhf)</sub></td>
+<td align="center"><a href="screenshots/batocera-arm64.webp"><img src="screenshots/batocera-arm64.webp" width="200" alt="Batocera (arm64)"></a><br><sub>Batocera (arm64)</sub></td>
+<td align="center"><a href="screenshots/recalbox-arm64.webp"><img src="screenshots/recalbox-arm64.webp" width="200" alt="Recalbox (arm64)"></a><br><sub>Recalbox (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/home-assistant-arm64.webp"><img src="screenshots/home-assistant-arm64.webp" width="200" alt="Home Assistant OS, in a browser (arm64)"></a><br><sub>Home Assistant OS, in a browser (arm64)</sub></td>
+<td align="center"><a href="screenshots/fedora-iot-arm64.webp"><img src="screenshots/fedora-iot-arm64.webp" width="200" alt="Fedora IoT (arm64)"></a><br><sub>Fedora IoT (arm64)</sub></td>
+<td align="center"><a href="screenshots/armbian-arm64.webp"><img src="screenshots/armbian-arm64.webp" width="200" alt="Armbian (arm64)"></a><br><sub>Armbian (arm64)</sub></td>
+<td align="center"><a href="screenshots/amazon-linux-arm64.webp"><img src="screenshots/amazon-linux-arm64.webp" width="200" alt="Amazon Linux (arm64)"></a><br><sub>Amazon Linux (arm64)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/raspbian-lite-jessie-armhf.webp"><img src="screenshots/raspbian-lite-jessie-armhf.webp" width="200" alt="Raspbian Lite Jessie (armhf)"></a><br><sub>Raspbian Lite Jessie (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspbian-lite-stretch-armhf.webp"><img src="screenshots/raspbian-lite-stretch-armhf.webp" width="200" alt="Raspbian Lite Stretch (armhf)"></a><br><sub>Raspbian Lite Stretch (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspbian-lite-buster-armhf.webp"><img src="screenshots/raspbian-lite-buster-armhf.webp" width="200" alt="Raspberry Pi OS Lite Buster (armhf)"></a><br><sub>Raspberry Pi OS Lite Buster (armhf)</sub></td>
+<td align="center"><a href="screenshots/raspbian-lite-bullseye-armhf.webp"><img src="screenshots/raspbian-lite-bullseye-armhf.webp" width="200" alt="Raspberry Pi OS Lite Bullseye (armhf)"></a><br><sub>Raspberry Pi OS Lite Bullseye (armhf)</sub></td>
+</tr>
+<tr>
+<td align="center"><a href="screenshots/raspios-lite-bookworm-arm64.webp"><img src="screenshots/raspios-lite-bookworm-arm64.webp" width="200" alt="Raspberry Pi OS Lite Bookworm (arm64)"></a><br><sub>Raspberry Pi OS Lite Bookworm (arm64)</sub></td>
+<td align="center"><a href="screenshots/raspios-lite-trixie-arm64.webp"><img src="screenshots/raspios-lite-trixie-arm64.webp" width="200" alt="Raspberry Pi OS Lite Trixie (arm64)"></a><br><sub>Raspberry Pi OS Lite Trixie (arm64)</sub></td>
+</tr>
+</table>
+<!-- end of screenshots -->
+
+## This is a total rewrite
+Vdesktop started in 2019 and then sat archived for years once Pi OS did not ship with a default `pi` user. Version 2.0 was written from scratch, and shares little more than the name with the old one.
+
+| | Old Vdesktop | Vdesktop 2.0 |
+| --- | --- | --- |
+| **Runs** | Raspberry Pi OS up to Buster, Twister OS, Kali | most Linux systems, old or new |
+| **Desktops** | X11 only | Wayland and X11 |
+| **Your image** | was modified directly | is never touched, unless you ask for it |
+| **Logging in** | typed `pi` and `raspberry` for you | up to the guest, like on a real computer |
+| **Other processors** | no | yes, with FEX or qemu |
+| **Installation discs** | no | yes |
+
+Old settings and commands do not carry over. If you still have the old `vdesktop` folder, move it out of the way first.
 
 ## Bigger than Pi
 Vdesktop was born on a Raspberry Pi, but **nothing about it needs one**. It is built on standard parts of Linux, so it should work anywhere that Linux does: your laptop, your gaming PC, a server, or that other ARM board in your drawer.
@@ -131,72 +201,6 @@ This creates the file `my.img` and shows it to the guest as an empty drive. Star
 The drive has 32 GB, but the file only takes the space that is really used. For another size, use `VDESKTOP_DRIVE_SIZE=64G`. If the installer finds no drive (Cutefish), add `VDESKTOP_DRIVE_NAME=nvme9n1`.
  - Your own drives do not exist in the guest, so the installer cannot erase them.
  - Do not choose encryption or LVM. The guest would need access to the device mapper of your computer, and with that to all of your drives.
-
-## Gallery
-All 38 in a window on a Raspberry Pi 5. Click for the full size.
-
-<!-- screenshots -->
-<table>
-<tr>
-<td align="center"><a href="screenshots/raspbian-wheezy-armhf.webp"><img src="screenshots/raspbian-wheezy-armhf.webp" width="200" alt="Raspbian Wheezy (armhf)"></a><br><sub>Raspbian Wheezy (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspbian-jessie-armhf.webp"><img src="screenshots/raspbian-jessie-armhf.webp" width="200" alt="Raspbian Jessie (armhf)"></a><br><sub>Raspbian Jessie (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspbian-stretch-armhf.webp"><img src="screenshots/raspbian-stretch-armhf.webp" width="200" alt="Raspbian Stretch (armhf)"></a><br><sub>Raspbian Stretch (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspios-buster-armhf.webp"><img src="screenshots/raspios-buster-armhf.webp" width="200" alt="Raspberry Pi OS Buster (armhf)"></a><br><sub>Raspberry Pi OS Buster (armhf)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/raspios-bullseye-armhf.webp"><img src="screenshots/raspios-bullseye-armhf.webp" width="200" alt="Raspberry Pi OS Bullseye (armhf)"></a><br><sub>Raspberry Pi OS Bullseye (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspios-bookworm-arm64.webp"><img src="screenshots/raspios-bookworm-arm64.webp" width="200" alt="Raspberry Pi OS Bookworm (arm64)"></a><br><sub>Raspberry Pi OS Bookworm (arm64)</sub></td>
-<td align="center"><a href="screenshots/raspios-trixie-armhf.webp"><img src="screenshots/raspios-trixie-armhf.webp" width="200" alt="Raspberry Pi OS Trixie (armhf)"></a><br><sub>Raspberry Pi OS Trixie (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspios-trixie-arm64.webp"><img src="screenshots/raspios-trixie-arm64.webp" width="200" alt="Raspberry Pi OS Trixie (arm64)"></a><br><sub>Raspberry Pi OS Trixie (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/raspios-pc-trixie-amd64.webp"><img src="screenshots/raspios-pc-trixie-amd64.webp" width="200" alt="Raspberry Pi OS Trixie for PCs (amd64)"></a><br><sub>Raspberry Pi OS Trixie for PCs (amd64)</sub></td>
-<td align="center"><a href="screenshots/pi-topos-armhf.webp"><img src="screenshots/pi-topos-armhf.webp" width="200" alt="pi-topOS (armhf)"></a><br><sub>pi-topOS (armhf)</sub></td>
-<td align="center"><a href="screenshots/twister-arm64.webp"><img src="screenshots/twister-arm64.webp" width="200" alt="Twister OS (arm64)"></a><br><sub>Twister OS (arm64)</sub></td>
-<td align="center"><a href="screenshots/kde7-arm64.webp"><img src="screenshots/kde7-arm64.webp" width="200" alt="KDE 7 by leepspvideo (arm64)"></a><br><sub>KDE 7 by leepspvideo (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/kali-arm64.webp"><img src="screenshots/kali-arm64.webp" width="200" alt="Kali Linux (arm64)"></a><br><sub>Kali Linux (arm64)</sub></td>
-<td align="center"><a href="screenshots/ubuntu-arm64.webp"><img src="screenshots/ubuntu-arm64.webp" width="200" alt="Ubuntu (arm64)"></a><br><sub>Ubuntu (arm64)</sub></td>
-<td align="center"><a href="screenshots/popos-arm64.webp"><img src="screenshots/popos-arm64.webp" width="200" alt="Pop!_OS (arm64)"></a><br><sub>Pop!_OS (arm64)</sub></td>
-<td align="center"><a href="screenshots/manjaro-arm64.webp"><img src="screenshots/manjaro-arm64.webp" width="200" alt="Manjaro (arm64)"></a><br><sub>Manjaro (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/fedora-kde-arm64.webp"><img src="screenshots/fedora-kde-arm64.webp" width="200" alt="Fedora KDE (arm64)"></a><br><sub>Fedora KDE (arm64)</sub></td>
-<td align="center"><a href="screenshots/fedora-cosmic-arm64.webp"><img src="screenshots/fedora-cosmic-arm64.webp" width="200" alt="Fedora COSMIC (arm64)"></a><br><sub>Fedora COSMIC (arm64)</sub></td>
-<td align="center"><a href="screenshots/opensuse-gnome-arm64.webp"><img src="screenshots/opensuse-gnome-arm64.webp" width="200" alt="openSUSE GNOME (arm64)"></a><br><sub>openSUSE GNOME (arm64)</sub></td>
-<td align="center"><a href="screenshots/cutefish-arm64.webp"><img src="screenshots/cutefish-arm64.webp" width="200" alt="Cutefish, with a Mac application (arm64)"></a><br><sub>Cutefish, with a Mac application (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/whonix-gateway-amd64.webp"><img src="screenshots/whonix-gateway-amd64.webp" width="200" alt="Whonix Gateway (amd64)"></a><br><sub>Whonix Gateway (amd64)</sub></td>
-<td align="center"><a href="screenshots/dietpi-arm64.webp"><img src="screenshots/dietpi-arm64.webp" width="200" alt="DietPi (arm64)"></a><br><sub>DietPi (arm64)</sub></td>
-<td align="center"><a href="screenshots/postmarketos-arm64.webp"><img src="screenshots/postmarketos-arm64.webp" width="200" alt="postmarketOS (arm64)"></a><br><sub>postmarketOS (arm64)</sub></td>
-<td align="center"><a href="screenshots/libreelec-kodi-arm64.webp"><img src="screenshots/libreelec-kodi-arm64.webp" width="200" alt="LibreELEC, Kodi (arm64)"></a><br><sub>LibreELEC, Kodi (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/lakka-arm64.webp"><img src="screenshots/lakka-arm64.webp" width="200" alt="Lakka (arm64)"></a><br><sub>Lakka (arm64)</sub></td>
-<td align="center"><a href="screenshots/retropie-armhf.webp"><img src="screenshots/retropie-armhf.webp" width="200" alt="RetroPie (armhf)"></a><br><sub>RetroPie (armhf)</sub></td>
-<td align="center"><a href="screenshots/batocera-arm64.webp"><img src="screenshots/batocera-arm64.webp" width="200" alt="Batocera (arm64)"></a><br><sub>Batocera (arm64)</sub></td>
-<td align="center"><a href="screenshots/recalbox-arm64.webp"><img src="screenshots/recalbox-arm64.webp" width="200" alt="Recalbox (arm64)"></a><br><sub>Recalbox (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/home-assistant-arm64.webp"><img src="screenshots/home-assistant-arm64.webp" width="200" alt="Home Assistant OS, in a browser (arm64)"></a><br><sub>Home Assistant OS, in a browser (arm64)</sub></td>
-<td align="center"><a href="screenshots/fedora-iot-arm64.webp"><img src="screenshots/fedora-iot-arm64.webp" width="200" alt="Fedora IoT (arm64)"></a><br><sub>Fedora IoT (arm64)</sub></td>
-<td align="center"><a href="screenshots/armbian-arm64.webp"><img src="screenshots/armbian-arm64.webp" width="200" alt="Armbian (arm64)"></a><br><sub>Armbian (arm64)</sub></td>
-<td align="center"><a href="screenshots/amazon-linux-arm64.webp"><img src="screenshots/amazon-linux-arm64.webp" width="200" alt="Amazon Linux (arm64)"></a><br><sub>Amazon Linux (arm64)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/raspbian-lite-jessie-armhf.webp"><img src="screenshots/raspbian-lite-jessie-armhf.webp" width="200" alt="Raspbian Lite Jessie (armhf)"></a><br><sub>Raspbian Lite Jessie (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspbian-lite-stretch-armhf.webp"><img src="screenshots/raspbian-lite-stretch-armhf.webp" width="200" alt="Raspbian Lite Stretch (armhf)"></a><br><sub>Raspbian Lite Stretch (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspbian-lite-buster-armhf.webp"><img src="screenshots/raspbian-lite-buster-armhf.webp" width="200" alt="Raspberry Pi OS Lite Buster (armhf)"></a><br><sub>Raspberry Pi OS Lite Buster (armhf)</sub></td>
-<td align="center"><a href="screenshots/raspbian-lite-bullseye-armhf.webp"><img src="screenshots/raspbian-lite-bullseye-armhf.webp" width="200" alt="Raspberry Pi OS Lite Bullseye (armhf)"></a><br><sub>Raspberry Pi OS Lite Bullseye (armhf)</sub></td>
-</tr>
-<tr>
-<td align="center"><a href="screenshots/raspios-lite-bookworm-arm64.webp"><img src="screenshots/raspios-lite-bookworm-arm64.webp" width="200" alt="Raspberry Pi OS Lite Bookworm (arm64)"></a><br><sub>Raspberry Pi OS Lite Bookworm (arm64)</sub></td>
-<td align="center"><a href="screenshots/raspios-lite-trixie-arm64.webp"><img src="screenshots/raspios-lite-trixie-arm64.webp" width="200" alt="Raspberry Pi OS Lite Trixie (arm64)"></a><br><sub>Raspberry Pi OS Lite Trixie (arm64)</sub></td>
-</tr>
-</table>
-<!-- end of screenshots -->
 
 ## Will my system work?
 Vdesktop has no list of supported systems. A system is likely to work if it has:
