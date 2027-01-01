@@ -51,6 +51,20 @@ The desktop opens in a window, and the terminal becomes the console of the guest
 **To skip the desktop**, add `cli`. This only affects that boot and does not change the guest. To make it the default, set `VDESKTOP_BOOT_MODE=cli` in the [settings](#settings). It also works over SSH.  
 **To shut down**, use the menu of the guest, run `sudo poweroff` in the terminal, or close the window.
 
+## No Pi? No problem!
+Vdesktop was born on a Raspberry Pi, but **nothing about it needs one**. It is built on standard parts of Linux, so it should work anywhere that Linux does.
+
+|  | On x86_64 device | On arm64 device |
+| --- | --- | --- |
+| Run ARM 32-bit linux | ✔️|✔️|
+| Run ARM 64-bit linux | ✔️|✔️|
+| Run x86 32-bit linux | ✔️|✔️|
+| Run x86 64-bit linux | ✔️|✔️|
+| --- | --- | --- |
+| Wayland desktop | ✔️|✔️|
+| X11 desktop| ✔️|✔️|
+| Console | ✔️|✔️|
+
 ## Gallery
 All 38 in a window on a Raspberry Pi 5. Click for the full size.
 
@@ -130,16 +144,6 @@ Vdesktop started in 2019 and then sat archived for years once Pi OS did not ship
 | **Installation discs** | no | yes |
 
 Old settings and commands do not carry over. If you still have the old `vdesktop` folder, move it out of the way first.
-
-## Bigger than Pi
-Vdesktop was born on a Raspberry Pi, but **nothing about it needs one**. It is built on standard parts of Linux, so it should work anywhere that Linux does: your laptop, your gaming PC, a server, or that other ARM board in your drawer.
-
-- **Any computer.** On a PC, systems made for PCs run at native speed, and those made for a Raspberry Pi are emulated. On an ARM computer, it is the other way around.
-- **Any desktop.** Wayland or X11, it opens a window either way. No desktop at all? Use `cli` mode, even over SSH.
-- **Any graphics card with a normal Linux driver.** Even the NVIDIA driver works: guests get to use the one you already have.
-- **Any distro with systemd.** On Debian, Ubuntu and everything based on them, Vdesktop installs what it needs. On others, install the same programs yourself: `systemd-nspawn`, `nft`, `qemu-nbd`, `gcc`, `wget`, `xz`, `Xephyr`, `xprop`, `xclip`, `wl-copy`, `xauth`, `getcap`, and for the window, [yad-py](https://github.com/Botspot/yad-py).
-
-So far it has been tested on a Raspberry Pi 5 with Raspberry Pi OS Bookworm (64-bit), a Raspberry Pi 4 with Trixie, and a PC with Debian 13 and an NVIDIA card. Running it on something else? [Tell me how it went](https://github.com/Botspot/vdesktop/issues), especially if it did not work.
 
 ## What is it good for?
 - Customizing an image before you flash it: install packages, change settings, then `save` the result as a new image.
