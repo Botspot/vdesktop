@@ -724,6 +724,44 @@ DefaultEnvironment=$(paste -sd ' ' "$folder/environment")" | guest_file nvidia.c
   done
 }
 
+#sudo forgets the password after a few minutes, or when its terminal is closed. So what has to be done as root later is started while sudo still knows it
+
+root_code() { #output what the jobs below need to know. They run as root, so they must not read it from a place where other programs can change it
+  declare -p DIRECTORY VDESKTOP_MACHINE_NAME MOUNTPOINT rundir rundir_name XDG_RUNTIME_DIR DISPLAY X_DISPLAY host_wayland user_namespace emulate namespaces_pid relay_socket module_folders empty_files loop_devices loop nbd original_nbd original drive temporary unfinished netboot_pid cable range old_ip_forward 2>/dev/null
+  declare -f warning umount_retry network_stop power_off answered x_bind guest_wayland clipboard_watch drive_links stop_guest undo
+}
+
+root_job() { #run the function $1 as root until stop_guest ends it. Only for the background
+  exec sudo --preserve-env=XDG_RUNTIME_DIR,XAUTHORITY bash -c "$(root_code)
+$1" "vdesktop-job $rundir_name" </dev/null
+}
+
+helper_start() { #start a process that waits as root for the few actions of as_root. It ends when vdesktop is gone. Other programs of the user could talk to it too, so it must never run a command that it was sent, and it checks everything else
+  exec {helper_in}<> <(:)
+  #in its own session, so that it does not end with the terminal
+  exec {helper_out}< <(exec sudo setsid -f bash -c "$(root_code)"'
+  while read -r action a b ;do
+    if [[ "$action $a $b" =~ ^(true|power_off|stop_guest|undo)\ \ $|^x_bind\ [0-9]+\ [0-9]+$|^answered\ (xserver|lockscreen)-(wanted|stopped)\ $ ]];then
+      "$action" $a $b </dev/null >&2
+    else
+      false
+    fi
+    echo $?
+  done' <"/dev/fd/$helper_in")
+  helper=yes
+  as_root true || helper=
+}
+
+as_root() { #run one of the actions of the helper. Before it was started, sudo still knows the password
+  [ "$helper" == yes ] || { "$@"; return; }
+  local status
+  echo "$*" >&$helper_in && read -r status <&$helper_out && return $status
+}
+
+answered() { #remove the request $1 of the guest. (see window_watch)
+  sudo rm -f "$rundir/guest/$1"
+}
+
 power_off() { #shut down the guest
   local leader="$(machinectl show "$VDESKTOP_MACHINE_NAME" -p Leader --value 2>/dev/null)"
   #machinectl sends a signal that does not arrive in qemu, and that only systemd understands
@@ -814,7 +852,7 @@ drive_start() { #make the file $drive appear as a hard drive in the guest. Loop 
   syscall_flags+=(--drives "${drives#,}")
   sudo mkdir "$rundir/guest/udev"
   sudo chown "$USER:" "$rundir/guest/udev"
-  drive_links </dev/null &
+  root_job drive_links &
   echo "[Unit]
 DefaultDependencies=no
 [Service]
@@ -1061,6 +1099,8 @@ x_bind() { #put the socket of X server $1 into the guest, as number $2
 }
 
 window_watch() { #open a Xephyr window when the guest starts an X11 desktop, power off the guest when its window is closed. Runs in the background
+  local helper helper_in helper_out #not the one of cleanup, because it does one thing at a time
+  helper_start
   #do not add -glamor: with it, Xephyr crashes when the window of an Xfce desktop is resized. OpenGL uses the CPU either way
   local xephyr_pid lock_pid lock_display xephyr_flags=(-ac -br -noreset -no-host-grab -dpi 96 -nolisten local -resizeable)
   trap 'kill $xephyr_pid $lock_pid $frame_pid 2>/dev/null' EXIT
@@ -1072,16 +1112,16 @@ window_watch() { #open a Xephyr window when the guest starts an X11 desktop, pow
       echo -n > "$rundir/guest/window-closed"
     fi
     if [ -s "$rundir/guest/window-closed" ] || ( [ ! -z "$xephyr_pid" ] && ! kill -0 $xephyr_pid 2>/dev/null ) ;then
-      power_off
+      as_root power_off
       return
     elif [ -f "$rundir/guest/xserver-stopped" ];then
       #the user logged out. HUP tells an X server to end all programs and start over, and Xephyr keeps its window
       [ -z "$xephyr_pid" ] || kill -HUP $xephyr_pid
-      sudo rm -f "$rundir/guest/xserver-stopped"
+      as_root answered xserver-stopped
     elif [ -f "$rundir/guest/lockscreen-stopped" ];then
       kill $lock_pid 2>/dev/null
       lock_pid=''
-      sudo rm -f "$rundir/guest/lockscreen-stopped"
+      as_root answered lockscreen-stopped
     elif [ -f "$rundir/guest/lockscreen-wanted" ];then
       #the user locked the screen, or wants to log in as somebody else. A real computer shows that on another virtual terminal. Here, another Xephyr covers the first one, in the same window
       lock_display=$((X_DISPLAY+1))
@@ -1093,8 +1133,8 @@ window_watch() { #open a Xephyr window when the guest starts an X11 desktop, pow
       while [ ! -S "/tmp/.X11-unix/X$lock_display" ] && kill -0 $lock_pid 2>/dev/null ;do
         sleep 0.1
       done
-      x_bind $lock_display "$(cat "$rundir/guest/lockscreen-wanted")"
-      sudo rm -f "$rundir/guest/lockscreen-wanted"
+      as_root x_bind $lock_display "$(cat "$rundir/guest/lockscreen-wanted")"
+      as_root answered lockscreen-wanted
     elif [ -f "$rundir/guest/xserver-wanted" ];then
       #still there if the guest was reset while it was locked
       [ -z "$lock_pid" ] || kill $lock_pid 2>/dev/null
@@ -1116,20 +1156,21 @@ window_watch() { #open a Xephyr window when the guest starts an X11 desktop, pow
         fi
       fi
       #the guest asks again after a reboot. The window is still open then, but the new boot has an empty /tmp
-      x_bind $X_DISPLAY "$(grep . "$rundir/guest/xserver-wanted" || echo $X_DISPLAY)" && sudo rm -f "$rundir/guest/xserver-wanted"
+      as_root x_bind $X_DISPLAY "$(grep . "$rundir/guest/xserver-wanted" || echo $X_DISPLAY)" && as_root answered xserver-wanted
     fi
     sleep 0.3
   done
 }
 
-cleanup() { #undo everything, whatever state it is in
-  trap '' EXIT SIGINT SIGTERM
-  [ -t 0 ] && echo -ne '\e]111\a' #terminal background color back to normal
-  status -n "Cleaning up... "
+stop_guest() { #the first part of cleanup
   #a guest that hangs only listens to SIGKILL
   sudo machinectl kill --signal=KILL "$VDESKTOP_MACHINE_NAME" &>/dev/null
   sudo pkill -f "^[^ ]*python3 $DIRECTORY/port-forward /run/netns/$rundir_name "
-  kill $(jobs -p) &>/dev/null
+  sudo pkill -f "^bash -c .* vdesktop-job $rundir_name\$" #see root_job
+  true
+}
+
+undo() { #the second part of cleanup
   [ "$(cat "/proc/$namespaces_pid/comm" 2>/dev/null)" != sleep ] || sudo kill "$namespaces_pid" 2>/dev/null
   [ -z "$relay_socket" ] || rm -f "$relay_socket"
   
@@ -1155,8 +1196,22 @@ cleanup() { #undo everything, whatever state it is in
   fi
   [ -z "$original_nbd" ] || sudo qemu-nbd --disconnect "$original_nbd" >/dev/null || warning "Failed to disconnect $original from $original_nbd"
   ! grep -qsz '/netboot$' "/proc/$netboot_pid/cmdline" || kill "$netboot_pid"
-  rm -f "$XDG_RUNTIME_DIR/$rundir_name.sock" "$state"
-  status_green "Done"
+  rm -f "$XDG_RUNTIME_DIR/$rundir_name.sock"
+}
+
+cleanup() { #undo everything, whatever state it is in
+  trap '' EXIT SIGINT SIGTERM SIGHUP
+  [ -t 0 ] && echo -ne '\e]111\a' #terminal background color back to normal
+  status -n "Cleaning up... "
+  as_root stop_guest
+  kill $(jobs -p) &>/dev/null
+  as_root undo
+  if [ -e "$rundir" ];then
+    warning "Failed to clean up. The next start of this guest will try again."
+  else
+    rm -f "$state"
+    status_green "Done"
+  fi
 }
 
 #the window belongs to the user, so only the commands that need it run as root
@@ -1865,6 +1920,8 @@ changes="$changes_dir/$VDESKTOP_CHANGES"
 
 #where programs for containers put overlays of their own. Those have the same kind of notes and special files as the change list, so these folders are always copied exactly
 container_folders=(/var/lib/docker /var/lib/containerd /var/lib/containers)
+
+sudo true || error "Vdesktop needs sudo. If it asks for a password, start vdesktop in a terminal."
 
 #find missing dependencies
 missing=()
@@ -2733,7 +2790,7 @@ DefaultEnvironment=LD_PRELOAD=/run/vdesktop/fake-screen.so VDESKTOP_NO_SEAT=yes"
   fi
   window_watch </dev/null &
   #sudo reads the keyboard if it can. Then most of what is typed into the console of the guest would get lost
-  [ "$VDESKTOP_ENABLE_CLIPBOARD" == yes ] && clipboard_watch </dev/null &>/dev/null &
+  [ "$VDESKTOP_ENABLE_CLIPBOARD" == yes ] && root_job clipboard_watch &>/dev/null &
 else
   mask_unit "${display_unit:-display-manager.service}"
   sudo ln -s /usr/lib/systemd/system/multi-user.target "$rundir/units-control/default.target"
@@ -2756,6 +2813,7 @@ if [ -t 0 ];then
 else
   flags+=(--console=read-only)
 fi
+helper_start #for cleanup. Nothing that it needs to know changes after this
 #a program that never stops taking memory must not freeze the host
 sudo "$DIRECTORY/memory-guard" "$VDESKTOP_MACHINE_NAME" $VDESKTOP_MAX_MEMORY </dev/null &
 flags+=(--oom-score-adjust=300)

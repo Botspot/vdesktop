@@ -836,3 +836,14 @@ Found by Botspot on the T7600: no network, no Tor Connection. On the Pi 5 it wor
 ### Updates, 2026-12-31
 
 - vdesktop updates like bvm now: at every start, with `git restore .` and a restart of the script, instead of only if nothing was edited. The `version` file is gone. vdesktop 1 compared with it: it says "Failed to check for updates!" now and continues.
+
+### sudo with a password, 2027-01-01
+
+- **Problem**: sudo forgets the password after 15 minutes (5 on some distros), and remembers it per terminal. After that, closing the window did not shut down the guest: a password prompt appeared in the middle of its console. Closing the terminal left the guest, its mounts and its network behind, even within the 15 minutes, because the terminal that sudo remembers is gone. Then cleanup deleted the state file, so the next start could not clean up either.
+- **Not good enough**: renewing it every minute with `sudo -n true`. That does not help if the terminal is closed or the computer was suspended. pkexec asks again for nearly every command, and there are over 100.
+- **First fix, rejected**: a root shell that reads commands from a pipe. Botspot noticed that it is a backdoor: every program of the same user can open that pipe through /proc/PID/fd and run anything as root.
+- **Fix**: `helper_start` starts a root process while sudo still knows the password. It gets its code and all paths at the start, and then only understands power_off, x_bind, answered, stop_guest and undo, with checked arguments. It is in its own session, and ends when nobody has the pipe open anymore. clipboard_watch and drive_links run as root from the start (`root_job`), so they need no pipe. Before the guest starts, cleanup uses sudo directly.
+- **Attack test**: another program of the same user wrote 8 kinds of commands to all pipes of vdesktop. None of them ran. It could only shut down the guest.
+- The state file is only deleted if cleanup worked.
+- **Tested** on a Pi 5 that needs a password, with `sudo -k` in the terminal of vdesktop instead of waiting: closing the window, closing the terminal, clipboard and reboot of a guest. On the T7600 with passwordless sudo: no change.
+- Test tools on a computer that needs a password: sudo uses the program in SUDO_ASKPASS if there is no terminal and DISPLAY is set.
